@@ -1,0 +1,19 @@
+extends: kuhn.yaml
+output_root: outputs_smoke
+warmstart_br_rounds: 1
+expansion_blocks: 1
+br_steps: 64
+bank_instances: 1
+bank_ppo_steps: 48
+bank_dqn_steps: 64
+bank_cfr_iterations: 8
+payoff_eval_episodes: 16
+risk_grid: [0.0, 0.2]
+ppo: {rollout: 32, minibatch: 16, epochs: 1, num_envs: 4}
+context: {matches: 3, horizon: 4, prefixes: [0,1,3], continuations: 2, label_episodes: 16, epochs: 2, ensemble: 3, batch: 8}
+match_horizon: [4]
+test_matches: 2
+audit_steps: 32
+audit_seeds: 3
+audit_eval_episodes: 16
+seeds: [11]

@@ -1,0 +1,5 @@
+extends: base.yaml
+game: markov_soccer
+label: markov_soccer
+game_params: {horizon: 40}
+exact_payoffs: false

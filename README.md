@@ -1,0 +1,107 @@
+# DACE 实验
+
+在 OpenSpiel 双人零和博弈上检验两个假设：对偶加权的响应训练能否扩大种群的约束收益前沿，以及历史条件化的部署策略能否在有限交互中获得相应收益。算法和预算来自 [DACE 研究规范](<DACE_implementation (1).md>)。
+
+## 安装与运行
+
+项目使用 Conda 环境 `rl`。本机验证环境为 Python 3.11、PyTorch 2.7.1+cu128、OpenSpiel 2.0.2 和 RTX 4090。已有 CUDA 版 PyTorch 的环境只需补齐缺少的依赖。
+
+```bash
+conda run -n rl python -m pip install -r requirements.txt
+conda run -n rl python -m pytest -q
+conda run --no-capture-output -n rl python -m scripts.run_all --config configs/kuhn_smoke.yaml
+```
+
+小预算配置会执行七种种群方法和对应的全部部署方式、审计与绘图，写入 `outputs_smoke/kuhn`。其中每场只有四局。下列命令执行正式预算，按基准、种子和方法在单卡上顺序运行。
+
+```bash
+conda run --no-capture-output -n rl python -m scripts.run_all \
+  --config configs/leduc.yaml configs/kuhn.yaml configs/markov_soccer.yaml
+```
+
+逐阶段复现实验使用以下入口。所有命令从项目根目录执行。
+
+```bash
+conda run -n rl python -m scripts.train_population --config configs/leduc.yaml --method dace --seed 11
+conda run -n rl python -m scripts.train_context --run outputs/leduc/dace/11
+conda run -n rl python -m scripts.evaluate --run outputs/leduc/dace/11 --suite all
+conda run -n rl python -m scripts.plot --root outputs --game leduc
+```
+
+`run_all` 接受 `--methods dace nash` 和 `--seeds 11 22` 等子集。`evaluate --suite` 支持 `frontier`、`adaptation`、`audit` 和 `all`。恢复任务时重跑相同命令。种群按单次扩展原子提交，恢复时校验策略哈希和配置。上下文训练需要最终种群。对局评估按部署方式、风险预算和时域恢复，已发布的单个 Parquet 文件包含完整的逐局记录。变更预算时请为新配置设置单独的 `output_root`。
+
+## 方法与计算口径
+
+| 种群方法参数 | 默认部署与用途 |
+|---|---|
+| `dace` | 对偶 Oracle 与任务调度。比较 GRU＋LP、固定 Nash、无约束 argmax、零上下文和随机上下文 |
+| `nash` | Nash-PSRO。比较固定 Nash、EXP3、受同一风险阈值约束的 Nash-BR 插值和 GRU＋LP |
+| `uniform` | Uniform-PSRO，固定均匀部署 |
+| `psd` | PSD-PSRO，部署 GRU＋LP |
+| `random_task` / `target_only` | 分别消融任务调度和对偶加权，部署 GRU＋LP |
+| `selfplay` | 单网络双座自博弈，按总受训方决策步对齐预算 |
+
+- A 固定为玩家 0，回报为 OpenSpiel 整局效用除以该游戏最大绝对收益。Kuhn 的因子为 2，Leduc 为 13。两种扑克的参考值由序列形式 LP 求得，分别约为 −0.02777778 和 −0.00658511。Markov Soccer 使用官方默认球场和 40 步时域，参考值取共享热启动种群的安全价值。环境缺少该游戏时使用 Oshi-Zumo，参数见运行目录的 `environment.json`。
+- PPO 和收益预测器在 CUDA 上优化，OpenSpiel 在 CPU 推进多个对局，当前学习策略批量做 GPU 推理。冻结策略和精确收益表在 CPU 求值。每个种子共享四轮热启动，正式 DACE 随后进行 16 个扩展块，共 37 个 A 策略和 21 个 B 策略。每次响应计 100,000 个受训方决策步，Kuhn 为 30,000 步。
+- 正式风险预算取规范中的七点网格。新增 A 行时，固定风险集合、阈值与原有收益估计，得到真实边际增益。最终各方法共享评价目标、约束风险对手和第三组独立风险对手。不可行任务保留缺口和覆盖率。只有全部任务可行才报告完整网格平均。
+- PSD 基线按论文的序列形式策略凸包采样，用己方到达概率计算混合策略在信息集的条件分布，同时使用轨迹奖励与直接 KL 梯度。工程默认包含纯策略顶点、16 个 Dirichlet 混合样本及权重 0.1；共享基础 PPO 网络和步数。[PSD-PSRO 原文，式 14–17、附录 C 和表 6](https://arxiv.org/html/2306.16884)
+- 所有基础 Actor 每局固定。上下文输入仅含己方信息、动作、已见对手动作、已结算回报和边界标记。Poker 使用公共下注动作，同时行动游戏隐藏对方同时提交的动作。固定对手的反事实收益可精确枚举；有状态对手从相同前缀克隆，独立抽样。扑克可缓存给定双方策略时的精确终局收益分布，从中抽取同分布的单局回报，记录抽样次数。三个预测器按各自验证 MSE 选 checkpoint。
+- 对手库分别按训练、验证、测试和风险审计用途生成。固定测试对手包括独立 PPO、DQN、未见规则，扑克另有 OpenSpiel outcome-sampling MCCFR 的平均策略。固定切换发生在第 17 局开局；随机切换每局以 0.1 概率首次切换；历史适应对手在自己上一局输掉后改变策略。生成种子、谱系和实际评估种子可追溯。
+- Poker 每个检查点使用 OpenSpiel 实现等价聚合和精确最佳响应，并将聚合收益与按整局抽样 Actor 的枚举期望核对。同时行动基准独立训练双方 PPO 响应，报告带采样误差的估计值。在线审计对完整 match 训练响应策略，三个训练种子独立；在独立样本上选择最强响应后，用另一组对局报告其实际收益。这里的离线风险约束适用于给定矩阵的一局期望。[OpenSpiel policy aggregator](https://github.com/google-deepmind/open_spiel/blob/master/open_spiel/python/algorithms/policy_aggregator.py)
+
+## 直接对战
+
+这一组只比较完整 DACE 对标准 Nash-PSRO 和单模型 PPO 自博弈的收益。DACE 在每场首局用池内纳什，之后根据实际对阵该对手时看到的历史更新自己的混合。标准 Nash-PSRO 双方每轮同时针对更新前的混合训练一个响应，最后冻结各自的纳什概率。自博弈在两个座位复用一套冻结网络。
+
+Leduc 的先后手分别评估。DACE 的后手版本用镜像座位独立训练，标准 Nash-PSRO 使用其相应座位的最终混合，自博弈使用同一共享网络和相应座位输入。每个参赛配置的 PPO 决策步预算相同。DACE 两个座位模型各使用一份训练预算，评估时每个座位只使用对应模型。
+
+```bash
+conda run --no-capture-output -n rl python -m scripts.train_population --config configs/leduc.yaml --method dace --seed 11
+conda run --no-capture-output -n rl python -m scripts.train_context --run outputs/leduc/dace/11
+conda run --no-capture-output -n rl python -m scripts.train_population --config configs/leduc_second.yaml --method dace --seed 11
+conda run --no-capture-output -n rl python -m scripts.train_context --run outputs/leduc_second/dace/11
+conda run --no-capture-output -n rl python -m scripts.train_population --config configs/leduc.yaml --method nash_standard --seed 11
+conda run --no-capture-output -n rl python -m scripts.train_population --config configs/leduc.yaml --method selfplay --seed 11
+conda run --no-capture-output -n rl python -m scripts.evaluate_crossplay --config configs/leduc.yaml --seed 11
+```
+
+`outputs/leduc/crossplay/11/` 中的报告给出单局归一化净收益、同一训练种子内的对局抽样区间和场胜平负，并保存逐局数据与图表。
+
+## 受控对手补充测试
+
+Kuhn 和 Leduc 可用已训练的模型运行独立对手测试。对手包括完整博弈树求出的纳什策略，以及偏加注、偏跟注、偏弃牌和均匀随机四种固定打法。A、B 由独立校准选定。校准在同一安全预算下，用两种针对性应对交叉打分，要求两边用错打法的损失均至少为 0.03 归一化分。
+
+测试从第 17 局开始分别切换 A→B 和 B→A，并设始终 A、始终 B 对照。配对对局使用相同的初始化和发牌种子。报告给出切换当局、第 17–20 局和第 21–24 局相对固定目标对手的差值。输出保存在各运行的 `controlled/`，含独立 Markdown 报告、PNG、CSV 和逐局 Parquet。重复同一命令可复用已完成的评估分片。
+
+```bash
+conda run --no-capture-output -n rl python -m scripts.evaluate_controlled \
+  --run outputs/leduc/dace/11 --device cpu
+```
+
+默认沿用正式场长与每个对手的场数，并在首个正风险预算下比较 GRU＋LP、无历史 LP 和固定 Nash。可以用 `--horizon 32`、`--matches`、`--epsilon` 生成单独的评估预算结果。该补充测试目前由有精确纳什对手可校验的两个扑克基准覆盖。
+
+## 自动生成实验报告
+
+三基准的全部配置完成后，`run_all` 自动写入 `outputs/DACE_实验报告.md`。报告嵌入 PNG，并提供对应的 PDF 和完整统计 CSV。报告按训练种子聚合，对照同种群的历史消融和同部署的种群消融。单基准运行的报告放在该基准目录，指定种子或方法子集时生成独立的子集报告。
+
+如需从已有数据重新生成，或给已启动的队列挂上报告生成任务，可以使用以下命令。`--wait` 会等待全部指定实验，去掉它则在结果缺失时立即退出。
+
+```bash
+conda run --no-capture-output -n rl python -m scripts.report --wait \
+  --config configs/leduc.yaml configs/kuhn.yaml configs/markov_soccer.yaml
+```
+
+## 结果文件
+
+| 位置 | 内容 |
+|---|---|
+| 每次运行的 `environment.json`、`config_resolved.yaml` | 实际游戏参数、收益尺度、软件版本、设备与训练预算 |
+| `checkpoints/`、`matrices/`、`policy_registry.json` | 每阶段的策略身份、冻结策略哈希、M/R、收益方差、样本数、种子与调度器状态。精确枚举的计数单位是终局历史 |
+| `oracle_log.jsonl`、`training_frontier.csv` | 实际响应训练成本、对偶变量、训练对手权重、约化收益、逐任务增益及全局边际贡献 |
+| `context.pt`、`context_metrics.json` | 最终种群对应的预测器、验证误差、排序相关、预测决策遗憾及标签生成成本 |
+| `frontier.csv`、`static.csv` | 独立对手集上的逐任务潜在前沿、可行覆盖、边际贡献与静态可利用度 |
+| `match_returns.parquet`、`summary.csv` | 每个 match 的选用 Actor、混合权重、真实收益、独立风险、切换时间及分窗口统计 |
+| `audit.csv`、`audit_checkpoints/` | 在线响应训练步数、选择集得分和所选响应的独立报告集收益 |
+| `outputs/<game>/figures/` | CSV 汇总及 PDF、SVG、PNG 图。先在训练种子内聚合，再对种子均值计算双侧 95% t 区间；仅一个种子时区间留空 |
+
+公共基准依赖 [OpenSpiel](https://github.com/google-deepmind/open_spiel)。完整运行的成本包括种群训练、反事实标签、对局评估及独立训练的审计响应；各阶段使用独立种子流。小预算结果用于软件验证，正式比较以五个独立训练种子的真实输出为准。

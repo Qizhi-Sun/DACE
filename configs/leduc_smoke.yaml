@@ -1,0 +1,3 @@
+extends: kuhn_smoke.yaml
+game: leduc_poker
+label: leduc

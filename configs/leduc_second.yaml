@@ -1,0 +1,3 @@
+extends: leduc.yaml
+label: leduc_second
+game_params: {starting_player: 1}

@@ -1,0 +1,10 @@
+# Use the CUDA-enabled PyTorch already installed in conda environment rl.
+torch==2.7.1
+open-spiel==2.0.2
+numpy==2.4.6
+scipy==1.17.1
+pandas==3.0.6
+pyarrow==26.0.1
+PyYAML==6.0.3
+matplotlib==3.11.2
+pytest==8.4.2

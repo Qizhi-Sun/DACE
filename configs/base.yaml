@@ -1,0 +1,24 @@
+output_root: outputs
+device: cuda:0
+torch_threads: 1
+game_params: {}
+warmstart_br_rounds: 4
+expansion_blocks: 16
+br_steps: 100000
+exact_payoffs: true
+payoff_eval_episodes: 512
+risk_grid: [0, 0.025, 0.05, 0.1, 0.2, 0.4, 0.8]
+scheduler: {ema: 0.8, beta: 0.1, forced_visit_period: 5}
+ppo: {lr: 0.0003, gamma: 1.0, gae_lambda: 0.95, clip: 0.2, entropy_coef: 0.01, value_coef: 0.5, max_grad_norm: 0.5, rollout: 2048, minibatch: 256, epochs: 4, num_envs: 64}
+context: {id_dim: 32, hidden_dim: 128, lr: 0.0003, batch: 64, epochs: 50, ensemble: 3, matches: 128, horizon: 32, prefixes: [0,1,2,4,8,16,24,31], continuations: 32, label_episodes: 256}
+bank_instances: 8
+bank_ppo_steps: 30000
+bank_dqn_steps: 30000
+bank_cfr_iterations: 300
+match_horizon: [32, 64]
+test_matches: 128
+audit_steps: 100000
+audit_seeds: 3
+audit_eval_episodes: 2048
+seeds: [11,22,33,44,55]
+methods: [dace,nash,uniform,psd,random_task,target_only,selfplay]

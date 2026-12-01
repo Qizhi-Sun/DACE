@@ -1,0 +1,5 @@
+extends: kuhn_smoke.yaml
+game: markov_soccer
+label: markov_soccer
+game_params: {horizon: 6}
+exact_payoffs: false

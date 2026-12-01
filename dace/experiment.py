@@ -1,0 +1,126 @@
+"""Run identity, reproducible seed streams and configuration shared by all commands."""
+from contextlib import contextmanager
+from hashlib import sha256
+from importlib.metadata import version
+import json
+import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+import fcntl
+
+import torch
+import yaml
+
+
+METHODS = ('dace', 'nash', 'uniform', 'psd', 'random_task', 'target_only', 'selfplay', 'nash_standard')
+
+
+def deployment_modes(method):
+    return {
+        'dace': ['lp', 'nash', 'argmax', 'no_history', 'random_context'],
+        'nash': ['nash', 'exp3', 'interpolation', 'lp'],
+        'uniform': ['uniform'], 'selfplay': ['selfplay'], 'nash_standard': ['nash'],
+    }.get(method, ['lp'])
+
+
+def stream(seed, *labels):
+    key = json.dumps([int(seed), *labels], separators=(',', ':'), default=str)
+    return int.from_bytes(sha256(key.encode()).digest()[:4], 'little')
+
+
+def config(path):
+    path = Path(path)
+    with path.open() as f:
+        overrides = yaml.safe_load(f)
+    parent = overrides.pop('extends', None)
+    base = config(path.parent / parent) if parent else {}
+    for key, val in overrides.items():
+        if isinstance(val, dict):
+            base[key] = {**base.get(key, {}), **val}
+        else:
+            base[key] = val
+    return base
+
+
+def write_text(path, text):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile('w', dir=path.parent, delete=False) as tmp:
+        tmp.write(text)
+    os.replace(tmp.name, path)
+
+
+def json_file(path, value):
+    write_text(path, json.dumps(value, indent=2, allow_nan=False))
+
+
+@contextmanager
+def lock(path):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('a+') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def locked_config(run, cfg):
+    path = Path(run) / 'config_resolved.yaml'
+    if path.exists() and yaml.safe_load(path.read_text()) != cfg:
+        raise ValueError(f'Configuration differs from {path}. Select a separate output_root.')
+    if not path.exists():
+        write_text(path, yaml.safe_dump(cfg, sort_keys=False))
+
+
+def initialize(cfg, method, seed):
+    from dace.engine import Game
+    if method not in METHODS:
+        raise ValueError(f'Unknown population method {method}')
+    if cfg['device'].startswith('cuda') and not torch.cuda.is_available():
+        raise RuntimeError('Requested CUDA training device unavailable in this process.')
+    torch.set_num_threads(cfg.get('torch_threads', 1))
+    game = Game(cfg['game'], cfg['game_params'])
+    run = Path(cfg['output_root']) / cfg['label'] / method / str(seed)
+    with lock(run / '.setup.lock'):
+        locked_config(run, dict(cfg, method=method, seed=seed))
+        env = dict(game=game.name, requested_game=cfg['game'], parameters=game.game.get_parameters(),
+                   observation_encoding='information_state' if game.use_information_state else 'observation',
+                   observation_dim=game.obs_dim,
+                   normalization_scale=float(game.scale), training_device=cfg['device'],
+                   torch=str(torch.__version__), cuda=torch.version.cuda,
+                   open_spiel=version('open-spiel'), scipy=version('scipy'),
+                   gpu=torch.cuda.get_device_name(torch.device(cfg['device']))
+                   if cfg['device'].startswith('cuda') else None)
+        json_file(run / 'environment.json', env)
+    return game, run
+
+
+
+def standard_psro_budgets(cfg):
+    """Match the post-warm DACE decision-step budget using paired PSRO updates."""
+    steps = cfg['br_steps']
+    calls = 3 * cfg['expansion_blocks']
+    budgets = [(steps, steps)] * (calls // 2)
+    if calls % 2:
+        first = (steps + 1) // 2
+        second = steps - first
+        if not second:
+            raise ValueError('A partial standard PSRO round needs at least two training steps')
+        budgets.append((first, second))
+    return budgets
+
+def require_final(run, cfg):
+    """Training checkpoints are committed atomically; downstream products need the last one."""
+    files = sorted((Path(run) / 'checkpoints').glob('*.json'))
+    last = json.loads(files[-1].read_text()) if files else {}
+    blocks, warm = cfg['expansion_blocks'], cfg['warmstart_br_rounds']
+    if cfg['method'] == 'selfplay':
+        expected = (0, 'selfplay')
+    elif blocks and cfg['method'] == 'nash_standard':
+        expected = (warm + len(standard_psro_budgets(cfg)), 'standard_nash')
+    elif blocks:
+        expected = (warm + 3*blocks, 'risk_b')
+    else:
+        expected = (warm, 'warm' if warm else 'init')
+    if (last.get('version'), last.get('stage')) != expected:
+        raise ValueError(f'Population unfinished at {run}. Resume train_population before this stage.')
+    return last

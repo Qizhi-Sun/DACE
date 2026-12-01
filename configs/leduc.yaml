@@ -1,0 +1,3 @@
+extends: base.yaml
+game: leduc_poker
+label: leduc

@@ -1,0 +1,4 @@
+extends: base.yaml
+game: kuhn_poker
+label: kuhn
+br_steps: 30000
