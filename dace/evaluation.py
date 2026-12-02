@@ -201,7 +201,7 @@ def eval_matches(game,P,opponents,lookup,risk,test_risk,ref,cfg,mode,eps,horizon
                         oracle_values[key] = frontier(risk,c,ref-eps)[1]
                     except InfeasibleFrontier:
                         oracle_values[key] = np.nan
-                rows.append(dict(method=cfg['method'],seed=cfg['seed'],mode=mode,epsilon=eps,horizon=horizon,
+                rows.append(dict(method=cfg['method'],seed=cfg['seed'],mode=mode,epsilon=float(eps),horizon=horizon,
                                  opponent=opponent.identity,family=opponent.family,match=index,episode=episode,
                                  actor=P[i].policy_id,mixture=x.tolist(),reward=reward,raw_reward=reward*game.scale,
                                  since_switch=episode-change if change is not None else -1,
@@ -215,6 +215,22 @@ def verify_splits(manifest, opponents):
         trained = {row[field] for members in manifest.values() for row in members}
         if trained.intersection(getattr(o,field) for o in opponents):
             raise ValueError(f'Test opponent shares training {field}')
+
+
+def merge_match_parts(paths, output):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    source_schema = pq.ParquetFile(paths[0]).schema_arrow
+    epsilon_index = source_schema.get_field_index('epsilon')
+    schema = source_schema.set(epsilon_index, pa.field('epsilon', pa.float64())).remove_metadata()
+    tmp = output.with_suffix('.partial')
+    with pq.ParquetWriter(tmp, schema) as writer:
+        for path in paths:
+            part = pq.ParquetFile(path)
+            for i in range(part.num_row_groups):
+                writer.write_table(part.read_row_group(i).cast(schema))
+    os.replace(tmp, output)
 
 
 def evaluate(game,cfg,run,suite):
@@ -277,13 +293,7 @@ def evaluate(game,cfg,run,suite):
             as_csv(pd.concat(curves),parts/(tag+'.curve.csv'))
             as_csv(pd.concat(summaries),parts/(tag+'.summary.csv'))
             os.replace(tmp,path)
-        tmp = run/'match_returns.partial'
-        with pq.ParquetWriter(tmp,pq.ParquetFile(paths[0]).schema_arrow) as writer:
-            for path in paths:
-                part = pq.ParquetFile(path)
-                for i in range(part.num_row_groups):
-                    writer.write_table(part.read_row_group(i))
-        os.replace(tmp,run/'match_returns.parquet')
+        merge_match_parts(paths, run/'match_returns.parquet')
         for suffix,filename in [('curve','adaptation_curve.csv'),('summary','summary.csv')]:
             as_csv(pd.concat([pd.read_csv(p.with_suffix('.'+suffix+'.csv')) for p in paths]),run/filename)
         # The final files have all been atomically published; drop only our duplicate shards.

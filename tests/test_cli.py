@@ -7,10 +7,27 @@ import subprocess
 import sys
 
 import pandas as pd
+import pyarrow as pa
 import pyarrow.parquet as pq
 import yaml
 
 from dace.experiment import config
+from dace.evaluation import merge_match_parts
+
+
+def test_legacy_match_parts_with_mixed_epsilon_types(tmp_path):
+    integer_part = tmp_path/'nash.parquet'
+    float_part = tmp_path/'lp.parquet'
+    merged = tmp_path/'match_returns.parquet'
+    pq.write_table(pa.table({'epsilon': [0], 'reward': [-1.]}), integer_part)
+    pq.write_table(pa.table({'epsilon': [.025], 'reward': [1.]}), float_part)
+
+    for parts in ([integer_part, float_part], [float_part, integer_part]):
+        merge_match_parts(parts, merged)
+        table = pq.read_table(merged)
+        assert table.schema.field('epsilon').type == pa.float64()
+        assert sorted(table['epsilon'].to_pylist()) == [0., .025]
+        assert sorted(table['reward'].to_pylist()) == [-1., 1.]
 
 
 def test_five_cli_entry_points_and_resume(tmp_path):

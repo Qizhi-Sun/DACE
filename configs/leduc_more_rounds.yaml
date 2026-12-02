@@ -1,0 +1,3 @@
+extends: leduc.yaml
+output_root: outputs/normal_deploy/rounds
+expansion_blocks: 32
