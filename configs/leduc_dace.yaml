@@ -1,5 +1,6 @@
 extends: leduc.yaml
-output_root: outputs_online_lp
+output_root: outputs_online_lp_warm50
+warmstart_br_rounds: 50
 methods: [dace]
 seeds: [11, 22, 33]
 exact_payoffs: false

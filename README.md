@@ -13,7 +13,7 @@ $py = '.\.venv-dace\Scripts\python.exe'
 & $py -m scripts.run_all --config configs/leduc_dace.yaml
 ~~~
 
-[正式配置](configs/leduc_dace.yaml) 使用 3 个种子、17 个目标、51 个扩张块，每块增加 1 个我方策略和 2 个风险对手。逐对手退化门槛取 0.025，正式结果保存到 `outputs_online_lp/`，小预算验证写入 `outputs_online_lp_smoke/`。冻结选项版保留在 Git 检查点 `c23c031`。动态乘子对照的历史代码保存在 Git 快照 `76d419e`，旧输出不能续接到新算法。下文为同一训练引擎的多方法基准接口，预算、扩张顺序和部署方式与上述配置分别设置。
+[正式配置](configs/leduc_dace.yaml) 使用 3 个种子、17 个目标、50 轮双方热启动和 51 个扩张块，每块增加 1 个我方策略和 2 个风险对手。热启动结束时双方各有 51 个策略，扩张后风险矩阵为 102 行、153 列。逐对手退化门槛取 0.025，正式结果保存到 `outputs_online_lp_warm50/`，旧的 4 轮实验保留在 `outputs_online_lp/`，小预算验证写入 `outputs_online_lp_smoke/`。冻结选项版保留在 Git 检查点 `c23c031`。动态乘子对照的历史代码保存在 Git 快照 `76d419e`，旧输出不能续接到新算法。下文为同一训练引擎的多方法基准接口，预算、扩张顺序和部署方式与上述配置分别设置。
 
 ## 代码导航
 
