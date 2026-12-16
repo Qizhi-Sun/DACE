@@ -187,8 +187,9 @@ def _advantages(batch, gamma, gae_lambda):
     return advantages
 
 
-def _train(game, opponents, probs, player, steps, seed, cfg, policy_id, own_population):
-    started = time.monotonic()
+def _train(game, opponents, probs, player, steps, seed, cfg, policy_id, own_population,
+           *, reward_signs=None, controller=None):
+    started = time.perf_counter()
     if steps <= 0:
         raise ValueError("steps must be positive")
     ppo = dict(lr=3e-4, gamma=1., gae_lambda=.95, clip=.2, entropy_coef=.01, value_coef=.5,
@@ -207,6 +208,9 @@ def _train(game, opponents, probs, player, steps, seed, cfg, policy_id, own_popu
     optimizer = torch.optim.Adam(model.parameters(), lr=ppo["lr"])
     rngs = [np.random.default_rng(s) for s in streams[1:]]
     rollout = Rollout(game, model, device, opponents, probs, player, rngs[:4])
+    def snapshot():
+        return Policy("mlp", game, policy_id, seed,
+                      {k: v.detach().cpu().numpy() for k, v in model.actor.state_dict().items()})
     order_rng, psd_rng = rngs[4:]
     psd_cfg = cfg.get("psd", {})
     weight = psd_cfg.get("weight", cfg.get("psd_weight", .1))
@@ -219,7 +223,7 @@ def _train(game, opponents, probs, player, steps, seed, cfg, policy_id, own_popu
     def synchronized_time():
         if device.type == "cuda":
             torch.cuda.synchronize(device)
-        return time.monotonic()
+        return time.perf_counter()
 
     while actual_steps < steps:
         target = min(steps - actual_steps, ppo["rollout"])
@@ -228,6 +232,12 @@ def _train(game, opponents, probs, player, steps, seed, cfg, policy_id, own_popu
         rollout_seconds += synchronized_time() - begin_collection
         truncations += sum(not episode.state.is_terminal() for episode in batch.episodes)
         size = len(batch.actions)
+        if reward_signs is not None:
+            # Sign depends on the sampled opponent, never on a feature seen by B.
+            # The critic already predicts the signed return, including bootstraps.
+            for ep in batch.episodes:
+                for idx in ep.indices:
+                    batch.rewards[idx] *= reward_signs[ep.opponent]
         obs, masks = np.stack(batch.obs), np.stack(batch.masks)
         if own_population:
             current = rollout.network(obs, masks)[0].astype(np.float64)
@@ -266,8 +276,12 @@ def _train(game, opponents, probs, player, steps, seed, cfg, policy_id, own_popu
                 updates += 1
         optimization_seconds += synchronized_time() - begin_optimization
         actual_steps += size
-    frozen = Policy("mlp", game, policy_id, seed, {k: v.detach().cpu().numpy() for k, v in model.actor.state_dict().items()})
-    elapsed = time.monotonic() - started
+        if controller is not None and actual_steps < steps and actual_steps >= controller.next_step:
+            opponents, weights = controller.update(snapshot(), actual_steps)
+            rollout.counts = np.pad(rollout.counts, (0, len(opponents) - len(rollout.counts)))
+            rollout.opponents, rollout.weights = opponents, weights
+    frozen = snapshot()
+    elapsed = time.perf_counter() - started
     stats = {"actual_steps": actual_steps, "env_steps": rollout.env_steps, "episodes": rollout.episodes,
              "opponent_counts": rollout.counts.tolist(), "elapsed_seconds": elapsed, "updates": updates,
              "truncated_episodes": truncations, "rollout_seconds": rollout_seconds,

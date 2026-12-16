@@ -1,0 +1,21 @@
+extends: leduc.yaml
+output_root: outputs_relative
+seeds: [11, 22, 33]
+methods: [relative]
+exact_payoffs: false
+payoff_eval_episodes: 16384
+expansion_blocks: 51
+relative:
+  sigma: 0.025
+  dual_every: 10000
+  dual_episodes: 2048
+  dual_lr: 8.0
+  search_steps: 100000
+  selection_episodes: 8192
+  audit_episodes: 16384
+  margin_se: 2.0
+  min_share: 0.05
+  repair_steps: 50000
+  search_restarts: 2
+  # Context supervision also uses sampled hands.
+  context_labels: 4096

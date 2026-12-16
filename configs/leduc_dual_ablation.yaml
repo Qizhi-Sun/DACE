@@ -1,0 +1,3 @@
+extends: leduc_relative.yaml
+output_root: outputs_dual_ablation
+fixed_risk_mass: 0.5

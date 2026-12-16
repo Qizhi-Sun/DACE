@@ -44,7 +44,11 @@ def collect(game, actors, opponents, mix, cfg, seed, stats=None):
     dataset, cache = [], {}
     started = time.monotonic()
     laws = None
-    if getattr(game, 'name', None) in ('kuhn_poker', 'leduc_poker'):
+    sampler = None
+    if cfg.get('method') == 'relative':
+        from dace.sampled_poker import PokerSampler
+        sampler = PokerSampler(game)
+    elif getattr(game, 'name', None) in ('kuhn_poker', 'leduc_poker'):
         from dace.context_poker import PokerRewardLaws
         laws = PokerRewardLaws(game)
     cost = dict(matches=0, behavior_episodes=0, stationary_sampled_episodes=0,
@@ -58,7 +62,15 @@ def collect(game, actors, opponents, mix, cfg, seed, stats=None):
             key = stream(seed, family, m, opp.identity)
             state = opp.start(stream(key, 'match'))
             rng = np.random.default_rng(stream(key, 'actor'))
-            if opp.kind == 'fixed' and opp.identity not in cache:
+            if sampler is not None:
+                for rival in (opp.first, opp.second):
+                    if rival is not None and rival not in cache:
+                        n = cfg['relative']['context_labels']
+                        cache[rival] = np.asarray([
+                            sampler.draw([a], [1.], rival, stream(seed, rival.policy_id, i), n).mean()
+                            for i, a in enumerate(actors)])
+                        cost['stationary_sampled_episodes'] += n * len(actors)
+            elif opp.kind == 'fixed' and opp.identity not in cache:
                 if cfg['exact_payoffs']:
                     cost['stationary_exact_evaluations'] += len(actors)
                 else:
@@ -72,7 +84,9 @@ def collect(game, actors, opponents, mix, cfg, seed, stats=None):
                 if t in prefixes:
                     label_seed = stream(key, 'labels', t)
                     repeats = hp['continuations']
-                    if opp.kind == 'fixed':
+                    if sampler is not None:
+                        target = sum(p * cache[rival] for rival, p in state.next_policy_distribution())
+                    elif opp.kind == 'fixed':
                         target = cache[opp.identity]
                     elif laws is not None:
                         target = laws.draw_labels(actors, state, label_seed, repeats)
@@ -192,13 +206,14 @@ def _evaluate(model, dataset, batch):
     return np.concatenate(preds)
 
 
-def train_context(game, P, Q, M, opponents_train, opponents_val, cfg, seed, run: Path):
+def train_context(game, P, Q, M, opponents_train, opponents_val, cfg, seed, run: Path,
+                  behavior_mix=None):
     for attr in ('identity', 'lineage'):
         overlap = {getattr(o, attr) for o in opponents_train} & {getattr(o, attr) for o in opponents_val}
         if overlap:
             raise ValueError(f'Context splits share {attr}: {overlap}')
     hp = cfg['context']
-    mix = .5 * nash(M)[0] + .5 / len(P)
+    mix = .5 * nash(M)[0] + .5 / len(P) if behavior_mix is None else behavior_mix
     costs = {'train': {}, 'val': {}}
     train = collect(game, P, opponents_train, mix, cfg, stream(seed, 'context', 'train'), costs['train'])
     val = collect(game, P, opponents_val, mix, cfg, stream(seed, 'context', 'val'), costs['val'])

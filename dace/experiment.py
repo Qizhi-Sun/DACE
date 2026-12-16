@@ -6,7 +6,10 @@ import json
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-import fcntl
+if os.name == 'nt':
+    import msvcrt
+else:
+    import fcntl
 
 import torch
 import yaml
@@ -59,7 +62,11 @@ def lock(path):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open('a+') as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
+        if os.name == 'nt':
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            fcntl.flock(f, fcntl.LOCK_EX)
         yield
 
 
@@ -73,7 +80,7 @@ def locked_config(run, cfg):
 
 def initialize(cfg, method, seed):
     from dace.engine import Game
-    if method not in METHODS:
+    if method not in METHODS and method != 'relative':
         raise ValueError(f'Unknown population method {method}')
     if cfg['device'].startswith('cuda') and not torch.cuda.is_available():
         raise RuntimeError('Requested CUDA training device unavailable in this process.')
