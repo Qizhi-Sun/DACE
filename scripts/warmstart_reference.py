@@ -7,11 +7,10 @@ import numpy as np
 
 from dace.controlled import opponent_suite
 from dace.engine import Game
-from dace.experiment import config, require_final
+from dace.experiment import config, file_hash, require_final
 from dace.lp import nash
-from dace.offline_candidates import file_hash
-from dace.population import load_population
-from scripts.train_candidates import ActorPolicy, audited_worst
+from dace.checkpoints import load_population
+from dace.poker import ActorPolicy, audited_worst
 
 
 @lru_cache(maxsize=None)

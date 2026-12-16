@@ -1,6 +1,5 @@
 """Evaluate a frozen poker run against equilibrium, fixed, and calibrated switch opponents."""
 import argparse
-from hashlib import file_digest
 import json
 from pathlib import Path
 
@@ -15,17 +14,12 @@ from dace.context import load_context
 from dace.controlled import opponent_suite, SWITCH_EPISODE, switch_effects
 from dace.engine import Game
 from dace.evaluation import as_csv, eval_matches, factory
-from dace.experiment import config, json_file, lock, require_final, write_text
-from dace.population import load_population
+from dace.experiment import file_hash, config, json_file, lock, require_final, write_text
+from dace.checkpoints import load_population
 from scripts.report_style import REPORT_STYLE
 
 
 PAIRED_CASES = ('fixed_A', 'fixed_B', 'A_to_B', 'B_to_A')
-
-
-def checksum(path):
-    with path.open('rb') as file:
-        return file_digest(file, 'sha256').hexdigest()
 
 
 @plt.rc_context(REPORT_STYLE)
@@ -106,7 +100,7 @@ def run_controlled(run, *, matches=None, horizons=None, epsilon=None, device=Non
     settings = dict(matches=matches, horizons=horizons, epsilon=epsilon, seed=cfg['seed'],
                     method=cfg['method'], device=str(device), population_version=state['version'],
                     actor_hashes=[state['registry'][actor.policy_id]['sha256'] for actor in P],
-                    context_sha256=checksum(model_path) if model is not None else None, protocol=2)
+                    context_sha256=file_hash(model_path) if model is not None else None, protocol=2)
     horizon_label = '-'.join(map(str, horizons))
     output = (run / 'controlled' / f'v{settings["protocol"]}'
               / f'H{horizon_label}_eps{epsilon:g}_matches{matches}_{str(device).replace(":", "")}')
@@ -126,7 +120,7 @@ def run_controlled(run, *, matches=None, horizons=None, epsilon=None, device=Non
         for horizon in horizons:
             for mode in modes:
                 budget = 0. if mode in ('nash', 'selfplay', 'uniform') else epsilon
-                make = factory(P, M, ref, model, mode, budget)
+                make = factory(P, M, state, model, mode, budget)
                 for case in cases:
                     part = output / f'part_{mode}_{horizon}_{case.identity}.parquet'
                     parts.append(part)

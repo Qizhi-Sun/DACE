@@ -56,6 +56,8 @@ def missing_results(grid):
             yield path, '种群检查点'
             continue
         names = ARTIFACTS
+        if cfg.get('screening') and cfg['method'] in ('dace', 'random_task', 'target_only'):
+            names += ('exact_audit.json',)
         if needs_context(cfg['method']):
             names += ('context.pt', 'context_metrics.json')
         missing = [name for name in names if not (path / name).is_file()]
@@ -187,7 +189,7 @@ def gain_summary(records):
     rows = []
     if len(frame):
         for (method, stage), data in frame.groupby(['method', 'stage'], sort=False):
-            rows.append((NAMES[method], '第一条 A 扩展' if stage == 'equilibrium_a' else '第二条 A 扩展',
+            rows.append((NAMES[method], '均衡响应' if stage == 'equilibrium_a' else '目标响应',
                          f'{(data.gain > 1e-9).sum()}/{len(data)}', score(by_seed(data, 'gain'))))
     return rows
 
@@ -279,7 +281,8 @@ def markdown_game(cfg, tables, records, folder, base):
     representative = at_point(summary, h, eps)
     dace = representative[representative.method.eq('dace') & representative['mode'].eq('lp')]
     headlines = []
-    for reference, method, mode in [('同种群固定 Nash', 'dace', 'nash'),
+    nash_label = '热启动固定 Nash' if cfg.get('screening') else '最终种群固定 Nash'
+    for reference, method, mode in [(nash_label, 'dace', 'nash'),
                                     ('同种群无历史 LP', 'dace', 'no_history'),
                                     ('Nash-PSRO＋相同在线 LP', 'nash', 'lp'),
                                     ('随机任务＋对偶 Oracle', 'random_task', 'lp'),
@@ -317,7 +320,8 @@ def markdown_game(cfg, tables, records, folder, base):
 
     board += ['### 收益—风险前沿', '',
               f'![约束前沿、可行覆盖率与静态审计曲线]({relative(folder / "frontier.png", base)})', '',
-              '左上为知道评价目标收益时，种群能达到的潜在收益。右上为共同风险阈值上的可行任务比例。'
+              '左上为知道评价目标收益时，种群能达到的潜在收益。右上为逐对手底线下的可行任务比例。'
+              '这些底线按本阶段基准在评价风险库上的收益计算，基准本身可行。'
               '下排展示静态单方风险及 NashConv 的训练轨迹。下表的网格均值仅纳入该种子全部任务可行的情况。'
               '曲线面积对每个目标的 ε 网格用梯形法积分，目标和种子各自等权。', '',
               f'[矢量版前沿与静态审计图]({relative(folder / "frontier.pdf", base)})', '']
@@ -364,7 +368,22 @@ def markdown_game(cfg, tables, records, folder, base):
 
     board += ['### 机制消融与成本', '',
               '下表的前沿增量来自训练日志。每个增量固定扩展前的风险库、目标与阈值。'
-              '两条扩展使用不同阶段的种群，种群级作用结合相同部署和预算下的逐种子对照解读。', '']
+              '目标响应增量按新增行前后同一组任务的 LP 最优值计算。', '']
+    if cfg.get('screening'):
+        board += ['目标响应训练使用扩张前 LP 的最优乘子。部署阶段只允许 GRU 在审核通过的 LP 混合中选择，'
+                  '无约束 argmax 仅作对照。完整博弈复核在冻结后执行，不影响名单。', '']
+        rows = []
+        for r in records:
+            if r['method'] not in ('dace', 'random_task', 'target_only'):
+                continue
+            snapshot = json.loads((r['path']/'population_state.json').read_text())
+            exact = json.loads((r['path']/'exact_audit.json').read_text())
+            tasks = [e for e in r['events'] if e['stage'] == 'adaptive_a']
+            active = sum(e['mu_l1'] > 1e-9 for e in tasks)
+            rows.append((NAMES[r['method']], r['seed'], f'{active}/{len(tasks)}',
+                         len(snapshot['screening']['options']), exact['violations'],
+                         f"{exact['max_increase']:.5f}"))
+        board += table(['方法', '种子', '非零乘子块', '含基准的选项数', '可利用度超限数', '最大增幅'], rows)
     gains = gain_summary(records)
     if gains:
         board += table(['种群', '分支', '正贡献次数', '每次平均前沿增量'], gains)

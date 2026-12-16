@@ -9,16 +9,17 @@ import pandas as pd
 from scipy.stats import t
 
 from dace.experiment import deployment_modes, json_file, stream, require_final
-from dace.lp import InfeasibleFrontier, frontier, nash
+from dace.lp import InfeasibleFrontier, frontier, nash, relative_floor
 
 
 def independent_frontier(M, R, ref, budgets, audit_matrix=None):
-    security = nash(M)[2]
+    # Allow a uniform external benchmark or one reference return per evaluation column.
+    security = nash(M - np.asarray(ref))[2]
     rows = []
     for k,c in enumerate(R.T):
         for eps in budgets:
             floor = ref-eps
-            row = dict(target=k,epsilon=eps,floor=floor,shortfall=max(0.,floor-security),
+            row = dict(target=k,epsilon=eps,floor=np.asarray(floor).tolist(),shortfall=max(0.,-eps-security),
                        feasible=False,oracle_return=np.nan,common_worst=np.nan,independent_worst=np.nan)
             try:
                 x,value,_,_ = frontier(M,c,floor)
@@ -119,14 +120,15 @@ class PayoffCache:
 
 
 def frontiers(game,run,cfg,cache,risks,targets,holdout):
-    from dace.population import load_population,population_checkpoints
+    from dace.checkpoints import load_population,population_checkpoints
     rows,stats = [],[]
     previous = {}
     for snap in population_checkpoints(run):
         version = snap['version']
         P,Q,_,M,_,ref = load_population(run,version)
         risk,target,test = [cache.matrix(P,pool) for pool in (risks,targets,holdout)]
-        values = independent_frontier(risk,target,ref,cfg['risk_grid'],test)
+        baseline = relative_floor(risk, snap['anchor'], 0.)
+        values = independent_frontier(risk,target,baseline,cfg['risk_grid'],test)
         for row in values:
             key = (row['target'],row['epsilon'])
             value = row['oracle_return']
@@ -160,15 +162,35 @@ def combinations(cfg):
                 yield mode,eps,horizon
 
 
-def factory(P,M,ref,model,mode,eps):
+def factory(P, M, snapshot, model, mode, eps):
     from dace.context import OnlineAgent
-    initial = OnlineAgent(P,M,ref,eps,model,mode,np.random.default_rng(0))
+    options = None
+    if 'screening' in snapshot and mode in ('lp', 'no_history', 'random_context'):
+        if eps != snapshot['screening']['sigma']:
+            raise ValueError('Frozen options were audited at another risk budget')
+        options = snapshot['screening']['options']
+    baseline = snapshot['anchor'] if mode != 'nash' or 'screening' in snapshot else snapshot['x_ne']
+    initial = OnlineAgent(P, M, baseline, eps, model, mode, np.random.default_rng(0),
+                          options=options)
     def make(seed):
         agent = copy(initial)
         agent.rng = np.random.default_rng(seed)
         agent.reset()
         return agent
     return make
+
+
+def audit_frozen_options(game, actors, snapshot, run):
+    """Evaluate single-hand risk after freezing. Never modify the screened library."""
+    from dace.poker import ActorPolicy, audited_worst
+    screening = snapshot['screening']
+    options = np.asarray(screening['options'])
+    wrapped = [ActorPolicy(game, a) for a in actors]
+    worst = np.array([audited_worst(game, wrapped, x) for x in options])
+    increase = worst[0] - worst
+    json_file(run/'exact_audit.json', dict(worst=worst.tolist(), differences=increase.tolist(),
+              max_increase=float(increase.max()), sigma=screening['sigma'],
+              violations=int((increase > screening['sigma'] + 1e-8).sum())))
 
 
 def eval_matches(game,P,opponents,lookup,risk,test_risk,ref,cfg,mode,eps,horizon,make,match_seed_key=None):
@@ -236,12 +258,14 @@ def merge_match_parts(paths, output):
 def evaluate(game,cfg,run,suite):
     import pyarrow as pa
     import pyarrow.parquet as pq
-    from dace.population import load_population
+    from dace.checkpoints import load_population
     from dace.context import load_context
     from dace.banks import build_bank
     from dace.audit import audit
     final = require_final(run,cfg)
     P,Q,_,M,_,ref = load_population(run,final['version'])
+    if 'screening' in final and not (run/'exact_audit.json').exists():
+        audit_frozen_options(game, P, final, run)
     seed = cfg['seed']
     opponents,targets = build_bank(game,cfg,seed,'test')
     split_file = run/'context_split.json'
@@ -261,6 +285,7 @@ def evaluate(game,cfg,run,suite):
     model = load_context(game,P,cfg,run) if needs_model else None
     if suite in ('all','adaptation') and not (run/'summary.csv').exists():
         risk,test_risk,target = [cache.matrix(P,pool) for pool in (risks,holdout,targets)]
+        baseline = relative_floor(risk, final['anchor'], 0.)
         lookup = {b.policy_id:c for b,c in zip(targets,target.T)}
         cache.save()
         # A partition is committed after an independent mode/budget/horizon finishes.
@@ -269,7 +294,7 @@ def evaluate(game,cfg,run,suite):
         parts.mkdir(exist_ok=True)
         paths = []
         for mode,eps,horizon in combinations(cfg):
-            make = factory(P,M,ref,model,mode,eps)
+            make = factory(P,M,final,model,mode,eps)
             tag = f'{mode}-{eps:g}-{horizon}'
             path = parts/(tag+'.parquet')
             paths.append(path)
@@ -279,7 +304,7 @@ def evaluate(game,cfg,run,suite):
             writer = None
             summaries,curves = [],[]
             try:
-                for frame in eval_matches(game,P,opponents,lookup,risk,test_risk,ref,cfg,mode,eps,horizon,make):
+                for frame in eval_matches(game,P,opponents,lookup,risk,test_risk,baseline,cfg,mode,eps,horizon,make):
                     table = pa.Table.from_pandas(frame,preserve_index=False)
                     if writer is None:
                         writer = pq.ParquetWriter(tmp,table.schema)
@@ -303,7 +328,7 @@ def evaluate(game,cfg,run,suite):
     if suite in ('all','audit') and not (run/'audit.csv').exists():
         rows = []
         for mode,eps,horizon in combinations(cfg):
-            make = factory(P,M,ref,model,mode,eps)
+            make = factory(P,M,final,model,mode,eps)
             tag = f'{mode}-{eps:g}-{horizon}'
             for row in audit(game,P,make,horizon,cfg,seed,run,tag):
                 rows.append(dict(method=cfg['method'],seed=seed,mode=mode,epsilon=eps,horizon=horizon,**row))

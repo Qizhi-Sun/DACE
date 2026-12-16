@@ -13,9 +13,9 @@ from scipy.sparse import csr_matrix, hstack, vstack
 from dace.controlled import opponent_suite
 from dace.engine import Game, _batch_probs
 from dace.experiment import config, require_final
-from dace.population import load_population
+from dace.checkpoints import load_population
 from dace.lp import sequence_equilibrium
-from scripts.train_candidates import actor_sequences
+from dace.poker import actor_sequences
 
 
 def public_paths(game, ids):

@@ -9,10 +9,10 @@ import pandas as pd
 from dace.controlled import opponent_suite
 from dace.engine import Game
 from dace.evaluation import as_csv
-from dace.experiment import config, require_final
+from dace.experiment import config, file_hash, require_final
 from dace.lp import nash
-from dace.offline_candidates import file_hash, load_candidate_agent
-from dace.population import load_population
+from dace.offline_candidates import load_candidate_agent
+from dace.checkpoints import load_population
 
 
 def compare_seed(output, run, seed):

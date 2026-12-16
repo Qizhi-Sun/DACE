@@ -8,14 +8,9 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 import numpy as np
 
 from dace.engine import load_policy, play, save_policy
-from dace.experiment import json_file, lock, stream
+from dace.experiment import file_hash, json_file, lock, stream
 from dace.lp import nash
 from dace.ppo import train_br
-
-
-def _digest(path):
-    with path.open("rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest()
 
 
 def _profile_identity(P, Q, folder):
@@ -27,7 +22,7 @@ def _profile_identity(P, Q, folder):
             checksums = []
             for policy in group:
                 save_policy(policy, path)
-                checksums.append(_digest(path))
+                checksums.append(file_hash(path))
             groups.append(checksums)
     return groups
 
@@ -49,13 +44,13 @@ def _candidate(game, pool, weights, player, steps, train_seed, cfg, folder, inde
     commit = path.with_suffix(".json")
     if commit.exists():
         record = json.loads(commit.read_text())
-        if _digest(path) != record["sha256"]:
+        if file_hash(path) != record["sha256"]:
             raise ValueError(f"Static audit policy checksum failed at {path}")
         return load_policy(path), record
     policy_id = f"static_audit.s{train_seed}.p{player}"
     policy, stats = train_br(game, pool, weights, player, steps, train_seed, cfg, policy_id)
     save_policy(policy, path)
-    record = dict(policy_id=policy_id, seed=train_seed, sha256=_digest(path), stats=stats)
+    record = dict(policy_id=policy_id, seed=train_seed, sha256=file_hash(path), stats=stats)
     json_file(commit, record)
     return policy, record
 
@@ -113,7 +108,7 @@ def static_sampled(game, P, Q, M, ref, cfg, seed, run, version):
         data_path = folder / "heldout.npz"
         if result_path.exists():
             result = json.loads(result_path.read_text())
-            if _digest(data_path) != result["static_heldout_sha256"]:
+            if file_hash(data_path) != result["static_heldout_sha256"]:
                 raise ValueError(f"Static audit sample checksum failed at {data_path}")
             return result
         json_file(folder / "profile.json", signature)
@@ -154,7 +149,7 @@ def static_sampled(game, P, Q, M, ref, cfg, seed, run, version):
             static_heldout_episodes=3*count, static_heldout_episodes_per_profile=count,
             static_selection_episodes=2*repeats*count if repeats > 1 else 0,
             static_a_selected_policy=record_a["selected_policy"], static_b_selected_policy=record_b["selected_policy"],
-            static_heldout_path=str(data_path.relative_to(run)), static_heldout_sha256=_digest(data_path),
+            static_heldout_path=str(data_path.relative_to(run)), static_heldout_sha256=file_hash(data_path),
         )
         json_file(result_path, result)
         return result

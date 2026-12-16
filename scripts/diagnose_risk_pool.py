@@ -11,8 +11,8 @@ from scipy.sparse import csr_matrix
 from dace.engine import Game
 from dace.experiment import config, require_final
 from dace.lp import frontier, nash
-from dace.population import load_population
-from scripts.train_candidates import ActorPolicy, audited_worst, sequence_payoffs
+from dace.checkpoints import load_population
+from dace.poker import ActorPolicy, audited_worst, sequence_payoffs
 
 
 def diagnose(run, output, traces=None, epsilon=.025):

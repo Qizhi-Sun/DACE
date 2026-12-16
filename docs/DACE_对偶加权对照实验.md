@@ -1,5 +1,7 @@
 # DACE 实验记录｜对偶加权是否优于只练目标
 
+> 历史版本 · 本文记录动态乘子 PPO 和当时的实验，代码与命令对应 Git 快照 76d419e。新版训练入口、算法及复核方法见[逐对手 LP](DACE_逐对手LP.md)。
+
 本轮只检验第二阶段的训练规则。**先把 Nash 混合、名单筛选和历史选择器拿开，比较刚训练完的策略。** 这个实验是[研究导读第 11 节](DACE_研究主线与实验导读.md#sec11)中的训练对照。
 
 [打开滚动报告](../outputs_dual_ablation/report/报告.md) · [逐个候选](../outputs_dual_ablation/report/actors.csv) · [配对差值](../outputs_dual_ablation/report/paired.csv) · [逐种子差值](../outputs_dual_ablation/report/paired_by_seed.csv)

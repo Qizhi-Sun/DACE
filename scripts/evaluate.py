@@ -1,13 +1,12 @@
 import argparse
 from pathlib import Path
 
-from dace.experiment import lock
+from dace.experiment import lock, open_run
 from dace.evaluation import evaluate
-from scripts.train_context import open_run
 
 
 def run_suite(run,suite='all'):
-    game,cfg = open_run(run)
+    game, cfg, _ = open_run(run)
     with lock(run/'.evaluate.lock'):
         evaluate(game,cfg,run,suite)
 

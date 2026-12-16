@@ -1,10 +1,23 @@
 # DACE 实验
 
-在 OpenSpiel 双人零和博弈上检验两个假设：对偶加权的响应训练能否扩大种群的约束收益前沿，以及历史条件化的部署策略能否在有限交互中获得相应收益。算法和预算来自 [DACE 研究规范](<DACE_implementation (1).md>)。
+主线是**受限种群 LP 的最优对偶变量指导 PPO 扩张**。每个风险对手单独设底线，基准取四轮热启动结束时冻结的 Nash 混合。先看 [逐对手 LP 设计、训练与复核](docs/DACE_逐对手LP.md)。
 
-## 安装与运行
+## 当前 Leduc 入口
 
-项目使用 Conda 环境 `rl`。本机验证环境为 Python 3.11、PyTorch 2.7.1+cu128、OpenSpiel 2.0.2 和 RTX 4090。已有 CUDA 版 PyTorch 的环境只需补齐缺少的依赖。
+从项目根目录在 PowerShell 执行。第一条是 CPU 小预算验证。第二条只训练正式种群，第三条可接着训练历史模型并完成评估和出图。训练和续跑使用相同命令。
+
+~~~powershell
+$py = '.\.venv-dace\Scripts\python.exe'
+& $py -m scripts.run_all --config configs/leduc_dace_smoke.yaml
+& $py -m scripts.train_population --config configs/leduc_dace.yaml --method dace --seed 11
+& $py -m scripts.run_all --config configs/leduc_dace.yaml
+~~~
+
+[正式配置](configs/leduc_dace.yaml) 使用 3 个种子、17 个目标、51 个扩张块，每块增加 1 个我方策略和 2 个风险对手。逐对手退化门槛取 0.025，结果保存到 `outputs_lp/`。动态乘子对照的历史代码保存在 Git 快照 `76d419e`，旧输出不能续接到新算法。下文为同一训练引擎的多方法基准接口，预算、扩张顺序和部署方式与上述配置分别设置。
+
+## 多方法基准的安装与运行
+
+项目使用 Conda 环境 `rl`。当前 Windows 验证环境使用 Python 3.11、PyTorch 2.9.1+cu128 和 OpenSpiel 2.0.2。已有 CUDA 版 PyTorch 的环境只需补齐缺少的依赖。
 
 ```bash
 conda run -n rl python -m pip install -r requirements.txt
@@ -42,7 +55,7 @@ conda run -n rl python -m scripts.plot --root outputs --game leduc
 | `selfplay` | 单网络双座自博弈，按总受训方决策步对齐预算 |
 
 - A 固定为玩家 0，回报为 OpenSpiel 整局效用除以该游戏最大绝对收益。Kuhn 的因子为 2，Leduc 为 13。两种扑克的参考值由序列形式 LP 求得，分别约为 −0.02777778 和 −0.00658511。Markov Soccer 使用官方默认球场和 40 步时域，参考值取共享热启动种群的安全价值。环境缺少该游戏时使用 Oshi-Zumo，参数见运行目录的 `environment.json`。
-- PPO 和收益预测器在 CUDA 上优化，OpenSpiel 在 CPU 推进多个对局，当前学习策略批量做 GPU 推理。冻结策略和精确收益表在 CPU 求值。每个种子共享四轮热启动，正式 DACE 随后进行 16 个扩展块，共 37 个 A 策略和 21 个 B 策略。每次响应计 100,000 个受训方决策步，Kuhn 为 30,000 步。
+- PPO 和收益预测器在 CUDA 上优化，OpenSpiel 在 CPU 推进多个对局，当前学习策略批量做 GPU 推理。冻结策略和精确收益表在 CPU 求值。每个种子共享四轮热启动，多方法网格基准随后进行 16 个扩展块，共 37 个 A 策略和 21 个 B 策略。每次响应计 100,000 个受训方决策步，Kuhn 为 30,000 步。
 - 正式风险预算取规范中的七点网格。新增 A 行时，固定风险集合、阈值与原有收益估计，得到真实边际增益。最终各方法共享评价目标、约束风险对手和第三组独立风险对手。不可行任务保留缺口和覆盖率。只有全部任务可行才报告完整网格平均。
 - PSD 基线按论文的序列形式策略凸包采样，用己方到达概率计算混合策略在信息集的条件分布，同时使用轨迹奖励与直接 KL 梯度。工程默认包含纯策略顶点、16 个 Dirichlet 混合样本及权重 0.1；共享基础 PPO 网络和步数。[PSD-PSRO 原文，式 14–17、附录 C 和表 6](https://arxiv.org/html/2306.16884)
 - 所有基础 Actor 每局固定。上下文输入仅含己方信息、动作、已见对手动作、已结算回报和边界标记。Poker 使用公共下注动作，同时行动游戏隐藏对方同时提交的动作。固定对手的反事实收益可精确枚举；有状态对手从相同前缀克隆，独立抽样。扑克可缓存给定双方策略时的精确终局收益分布，从中抽取同分布的单局回报，记录抽样次数。三个预测器按各自验证 MSE 选 checkpoint。
@@ -51,7 +64,7 @@ conda run -n rl python -m scripts.plot --root outputs --game leduc
 
 ## 直接对战
 
-这一组只比较完整 DACE 对标准 Nash-PSRO 和单模型 PPO 自博弈的收益。DACE 在每场首局用池内纳什，之后根据实际对阵该对手时看到的历史更新自己的混合。标准 Nash-PSRO 双方每轮同时针对更新前的混合训练一个响应，最后冻结各自的纳什概率。自博弈在两个座位复用一套冻结网络。
+这一组只比较完整 DACE 对标准 Nash-PSRO 和单模型 PPO 自博弈的收益。DACE 在每场首局用热启动纳什，之后根据实际对阵该对手时看到的历史更新自己的混合。标准 Nash-PSRO 双方每轮同时针对更新前的混合训练一个响应，最后冻结各自的纳什概率。自博弈在两个座位复用一套冻结网络。
 
 Leduc 的先后手分别评估。DACE 的后手版本用镜像座位独立训练，标准 Nash-PSRO 使用其相应座位的最终混合，自博弈使用同一共享网络和相应座位输入。每个参赛配置的 PPO 决策步预算相同。DACE 两个座位模型各使用一份训练预算，评估时每个座位只使用对应模型。
 

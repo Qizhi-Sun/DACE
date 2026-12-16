@@ -188,7 +188,7 @@ def _advantages(batch, gamma, gae_lambda):
 
 
 def _train(game, opponents, probs, player, steps, seed, cfg, policy_id, own_population,
-           *, reward_signs=None, controller=None):
+           *, reward_signs=None):
     started = time.perf_counter()
     if steps <= 0:
         raise ValueError("steps must be positive")
@@ -276,10 +276,6 @@ def _train(game, opponents, probs, player, steps, seed, cfg, policy_id, own_popu
                 updates += 1
         optimization_seconds += synchronized_time() - begin_optimization
         actual_steps += size
-        if controller is not None and actual_steps < steps and actual_steps >= controller.next_step:
-            opponents, weights = controller.update(snapshot(), actual_steps)
-            rollout.counts = np.pad(rollout.counts, (0, len(opponents) - len(rollout.counts)))
-            rollout.opponents, rollout.weights = opponents, weights
     frozen = snapshot()
     elapsed = time.perf_counter() - started
     stats = {"actual_steps": actual_steps, "env_steps": rollout.env_steps, "episodes": rollout.episodes,
@@ -298,6 +294,12 @@ def train_br(game, opponents, probs, player, steps, seed, cfg, policy_id, own_po
     if not np.isfinite(probs).all() or np.any(probs < 0) or probs.sum() <= 0:
         raise ValueError("Opponent weights must be finite, nonnegative, and have positive mass")
     return _train(game, opponents, probs / probs.sum(), player, steps, seed, cfg, policy_id, own_population)
+
+
+def train_relative_rival(game, actors, anchor, mixture, steps, seed, cfg, policy_id):
+    """B maximizes half of u(anchor,B) - u(mixture,B), without observing the branch."""
+    return _train(game, actors + actors, np.r_[anchor, mixture] * .5, 1, steps,
+                  seed, cfg, policy_id, None, reward_signs=np.repeat([-1., 1.], len(actors)))
 
 
 def train_selfplay(game, steps, seed, cfg, policy_id):

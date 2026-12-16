@@ -12,7 +12,7 @@ from torch import nn
 from torch.nn.utils.rnn import pad_sequence
 
 from dace.experiment import json_file, stream
-from dace.lp import frontier, nash
+from dace.lp import frontier, nash, padded_anchor, relative_floor
 
 
 def _labels(game, actors, state, seed, repeats, cost=None):
@@ -45,11 +45,11 @@ def collect(game, actors, opponents, mix, cfg, seed, stats=None):
     started = time.monotonic()
     laws = None
     sampler = None
-    if cfg.get('method') == 'relative':
-        from dace.sampled_poker import PokerSampler
+    if not cfg['exact_payoffs'] and getattr(game, 'name', None) in ('kuhn_poker', 'leduc_poker'):
+        from dace.poker import PokerSampler
         sampler = PokerSampler(game)
     elif getattr(game, 'name', None) in ('kuhn_poker', 'leduc_poker'):
-        from dace.context_poker import PokerRewardLaws
+        from dace.poker import PokerRewardLaws
         laws = PokerRewardLaws(game)
     cost = dict(matches=0, behavior_episodes=0, stationary_sampled_episodes=0,
                 stationary_exact_evaluations=0, continuation_episodes=0, actor_labels=0,
@@ -65,7 +65,7 @@ def collect(game, actors, opponents, mix, cfg, seed, stats=None):
             if sampler is not None:
                 for rival in (opp.first, opp.second):
                     if rival is not None and rival not in cache:
-                        n = cfg['relative']['context_labels']
+                        n = hp['label_episodes']
                         cache[rival] = np.asarray([
                             sampler.draw([a], [1.], rival, stream(seed, rival.policy_id, i), n).mean()
                             for i, a in enumerate(actors)])
@@ -273,17 +273,25 @@ class OnlineAgent:
     """One decision per episode. Carries only observations and settled feedback across episodes."""
     predicted_modes = {'lp', 'argmax', 'no_history', 'random_context', 'interpolation'}
 
-    def __init__(self, P, M, v_ref, epsilon, model, mode, rng):
+    def __init__(self, P, M, anchor, epsilon, model, mode, rng, *, options=None):
         if mode not in self.predicted_modes | {'exp3', 'nash', 'uniform', 'selfplay'}:
             raise ValueError(f'Unknown deployment mode {mode}')
         if mode in self.predicted_modes and model is None:
             raise ValueError(f'Mode {mode} requires a trained predictor')
         self.M = np.asarray(M, dtype=np.float64)
-        self.x_nash, _, value = nash(self.M)
-        self.v_eff = min(value, v_ref)
-        self.shortfall = v_ref - self.v_eff
-        self.floor = self.v_eff - epsilon
         self.n = len(P)
+        self.x_nash = nash(self.M)[0] if anchor is None else padded_anchor(anchor, self.n)
+        self.floor = relative_floor(self.M, self.x_nash, epsilon)
+        self.options = None
+        if options is not None:
+            rows = np.asarray(options, dtype=float)
+            if (rows.ndim != 2 or rows.shape[1] != self.n or not len(rows)
+                    or not np.isfinite(rows).all() or rows.min() < 0
+                    or not np.allclose(rows.sum(axis=1), 1., atol=1e-8, rtol=0)
+                    or not np.allclose(rows[0], self.x_nash)
+                    or np.min(rows @ self.M - self.floor) < -1e-7):
+                raise ValueError("Invalid frozen LP options")
+            self.options = rows
         self.mode = mode
         self.model = model
         self.rng = rng
@@ -305,6 +313,8 @@ class OnlineAgent:
                                     device=z.device, dtype=z.dtype)
             vectors.append(member.predict(z)[0])
         self.prediction = torch.stack(vectors).mean(dim=0).cpu().numpy()
+        if self.options is not None:
+            return self.options[np.argmax(self.options @ self.prediction)]
         if self.mode in ('argmax', 'interpolation'):
             best = np.zeros(self.n)
             best[self.prediction.argmax()] = 1.
@@ -315,7 +325,7 @@ class OnlineAgent:
             worse = drop > 0.
             alpha = 1.
             if worse.any():
-                alpha = np.clip(((security[worse] - self.floor) / drop[worse]).min(), 0., 1.)
+                alpha = np.clip(((security[worse] - self.floor[worse]) / drop[worse]).min(), 0., 1.)
             return self.x_nash * (1. - alpha) + best * alpha
         try:
             return frontier(self.M, self.prediction, self.floor)[0]

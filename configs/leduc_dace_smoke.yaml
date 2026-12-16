@@ -1,0 +1,20 @@
+extends: leduc_dace.yaml
+output_root: outputs_lp_smoke
+device: cpu
+seeds: [11]
+warmstart_br_rounds: 1
+expansion_blocks: 3
+bank_instances: 1
+bank_ppo_steps: 64
+bank_dqn_steps: 64
+bank_cfr_iterations: 8
+br_steps: 128
+payoff_eval_episodes: 256
+screening: {calibration_hands: 256, audit_hands: 512}
+ppo: {rollout: 32, minibatch: 32, epochs: 1, num_envs: 8}
+context: {matches: 2, horizon: 4, prefixes: [0, 2], continuations: 2, label_episodes: 128, epochs: 1, ensemble: 1, batch: 4}
+match_horizon: [4]
+test_matches: 2
+audit_steps: 32
+audit_seeds: 2
+audit_eval_episodes: 32

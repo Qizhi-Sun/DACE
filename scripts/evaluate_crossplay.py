@@ -14,10 +14,9 @@ from dace.context import load_context
 from dace.crossplay import SwappedLeducPolicy, play_matches, summarize_matches
 from dace.engine import Game
 from dace.evaluation import as_csv, factory
-from dace.experiment import config, json_file, lock, require_final, write_text
+from dace.experiment import config, file_hash, json_file, lock, require_final, write_text
 from dace.lp import nash
-from dace.population import load_population
-from scripts.evaluate_controlled import checksum
+from dace.checkpoints import load_population
 from scripts.report_style import REPORT_STYLE
 
 
@@ -115,7 +114,7 @@ def run_crossplay(cfg, seed=11, hands=64, matches=128, epsilon=.025, device="cpu
                   population={name:{"path": str(runs[name]),"version":state["version"],
                                     "policies": {key: rec["sha256"] for key,rec in state["registry"].items()}}
                               for name,(_,state,_) in loaded.items()},
-                  context={position:checksum(runs[position]/"context.pt") for position in POSITIONS if position!="balanced"})
+                  context={position:file_hash(runs[position]/"context.pt") for position in POSITIONS if position!="balanced"})
     tag=f'H{hands}_eps{epsilon:g}_matches{matches}_{device.replace(":", "")}'
     output=base/"crossplay"/str(seed)/tag
     with lock(output/".lock"):
@@ -140,7 +139,7 @@ def run_crossplay(cfg, seed=11, hands=64, matches=128, epsilon=.025, device="cpu
             spec,_,(actors,_,_,M,_,ref)=loaded[position]
             game=Game(spec["game"],spec["game_params"])
             model=load_context(game,actors,dict(spec,device=device),runs[position])
-            make_agent=factory(actors,M,ref,model,"lp",epsilon)
+            make_agent=factory(actors,M,loaded[position][1],model,"lp",epsilon)
             for key,(rivals,probs) in opponents[position].items():
                 part=output/f"{position}_{key}.parquet"
                 parts.append(part)

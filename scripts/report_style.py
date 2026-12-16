@@ -1,5 +1,11 @@
 """Matplotlib settings shared by the experiment figures."""
 from cycler import cycler
+from matplotlib.font_manager import fontManager
+
+
+_available = {font.name for font in fontManager.ttflist}
+_fonts = ['DejaVu Sans'] + [family for family in ('Microsoft YaHei', 'Noto Sans CJK SC', 'SimHei')
+                            if family in _available][:1]
 
 
 REPORT_STYLE = {
@@ -18,7 +24,7 @@ REPORT_STYLE = {
     'axes.titlesize': 16,
     'axes.titlepad': 9,
     'axes.labelsize': 11,
-    'font.family': ['DejaVu Sans', 'Noto Sans CJK SC'],
+    'font.family': _fonts,
     'axes.prop_cycle': cycler(color=[
         '#1f77b4', '#ff7f0e', '#2ca02c', '#9467bd', '#d62728',
         '#8c564b', '#17becf', '#e377c2', '#7f7f7f', '#bcbd22',

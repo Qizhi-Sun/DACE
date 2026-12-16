@@ -1,5 +1,7 @@
 # DACE 相对收益 PPO 训练
 
+> 历史版本 · 本文记录动态乘子 PPO 和当时的实验，代码与命令对应 Git 快照 76d419e。新版训练入口、算法及复核方法见[逐对手 LP](DACE_逐对手LP.md)。
+
 正式入口为 `scripts.train_relative`。当前实现面向 OpenSpiel 的双人 Leduc，也可用 Kuhn 做测试。仅使用采样收益训练，冻结种群并训练 GRU 后才调用精确最佳响应。不要用旧版 `scripts.run_all` 读取新格式。
 
 ## 运行与恢复

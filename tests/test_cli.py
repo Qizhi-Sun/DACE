@@ -1,7 +1,8 @@
 """A bounded real-OpenSpiel regression for CLI locking, resume and artifact handoff."""
 import json
 import os
-import select
+from queue import Queue
+from threading import Thread
 from pathlib import Path
 import subprocess
 import sys
@@ -83,8 +84,12 @@ def test_five_cli_entry_points_and_resume(tmp_path):
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           text=True, env=env) as waiter:
         try:
-            assert select.select([waiter.stdout], [], [], 30)[0], 'report waiter did not start'
-            assert '0/1' in waiter.stdout.readline()
+            # Windows select() only supports sockets, not subprocess stdout pipes.
+            line = Queue()
+            reader = Thread(target=lambda: line.put(waiter.stdout.readline()), daemon=True)
+            reader.start()
+            assert '0/1' in line.get(timeout=30)
+            reader.join()
             assert not report.exists()
             withheld.replace(audit)
             out, err = waiter.communicate(timeout=30)

@@ -1,6 +1,5 @@
 """History-dependent selection from a library of offline-evaluated poker mixtures."""
 import json
-from hashlib import file_digest
 from pathlib import Path
 
 import numpy as np
@@ -8,12 +7,41 @@ import torch
 
 from dace.context import OnlineAgent, load_context
 from dace.engine import Game, load_policy
-from dace.experiment import config
+from dace.experiment import file_hash, config, stream
+from dace.lp import padded_anchor
 
 
-def file_hash(path):
-    with Path(path).open('rb') as source:
-        return file_digest(source, 'sha256').hexdigest()
+def screen_options(sampler, actors, risks, anchor, solutions, target_ids, sigma, hp, seed):
+    """Calibrate each final LP mixture, then check it on a separate draw against all Q."""
+    base = padded_anchor(anchor, len(actors))
+    options, audit = [base], []
+
+    def measure(mix, stage, n, k):
+        rows = []
+        for rival in risks:
+            key = stream(seed, 'screen', stage, k, rival.policy_id)
+            ref = sampler.draw(actors, base, rival, key, n)
+            alt = sampler.draw(actors, mix, rival, key, n)
+            diff = ref - alt
+            rows.append([float(diff.mean()), float(diff.std(ddof=1) / np.sqrt(n))])
+        upper = max(mean + hp['margin_se'] * se for mean, se in rows)
+        return dict(upper=upper, columns=rows)
+
+    for k, (target, sol) in enumerate(zip(target_ids, solutions, strict=True)):
+        calibration = measure(sol.x, 'calibration', hp['calibration_hands'], k)
+        upper = calibration['upper']
+        share = 1. if upper <= sigma else .9 * sigma / upper
+        candidate = (1. - share) * base + share * sol.x
+        check = measure(candidate, 'audit', hp['audit_hands'], k)
+        idx = None
+        if share >= hp['min_share'] and check['upper'] <= sigma:
+            idx = next((i for i, row in enumerate(options)
+                        if np.allclose(candidate, row, atol=1e-10, rtol=0)), len(options))
+            if idx == len(options):
+                options.append(candidate)
+        audit.append(dict(target=target, x=sol.x.tolist(), share=share, calibration=calibration,
+                          audit=check, option=idx))
+    return dict(sigma=sigma, options=np.asarray(options).tolist(), candidates=audit)
 
 
 class CandidateAgent(OnlineAgent):

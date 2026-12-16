@@ -3,21 +3,12 @@ from pathlib import Path
 
 from dace.banks import build_bank
 from dace.context import train_context, load_context
-from dace.experiment import config, initialize, json_file, lock, require_final
-from dace.population import load_population
-
-
-def open_run(run):
-    cfg = config(run/'config_resolved.yaml')
-    game,expected = initialize(cfg,cfg['method'],cfg['seed'])
-    if expected.resolve() != run.resolve():
-        raise ValueError(f'Run path differs from resolved configuration: {expected}')
-    require_final(run,cfg)
-    return game,cfg
+from dace.experiment import json_file, lock, open_run
+from dace.checkpoints import load_population
 
 
 def train(run):
-    game,cfg = open_run(run)
+    game, cfg, final = open_run(run)
     seed = cfg['seed']
     with lock(run/'.context.lock'):
         P,Q,_,M,_,_ = load_population(run)
@@ -33,7 +24,11 @@ def train(run):
         json_file(run/'context_split.json', {k:[dict(identity=o.identity,lineage=o.lineage,family=o.family)
                                                for o in members]
                                               for k,members in [('train',train_set),('validation',val_set)]})
-        train_context(game,P,Q,M,train_set,val_set,cfg,seed,run)
+        behavior = None
+        if 'screening' in final:
+            import numpy as np
+            behavior = np.mean(final['screening']['options'], axis=0)
+        train_context(game,P,Q,M,train_set,val_set,cfg,seed,run, behavior_mix=behavior)
 
 
 def main():

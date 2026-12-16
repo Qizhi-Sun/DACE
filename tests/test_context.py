@@ -11,6 +11,29 @@ def policy(name):
     return SimpleNamespace(policy_id=name)
 
 
+def test_frozen_selection_uses_only_reviewed_mixtures(monkeypatch):
+    import torch
+    from dace.evaluation import factory
+    matrix = np.array([[.6, .3], [.2, .5]])
+    state = dict(anchor=[1.], screening=dict(sigma=.1, options=[[1., 0.], [.8, .2]]))
+    model = [SimpleNamespace(initial=lambda n: None, predict=lambda z: torch.tensor([[0., 1.]]),
+                             advance=lambda *args: None)]
+    pool = [policy('a'), policy('b')]
+    def no_online_solve(*args):
+        pytest.fail('A frozen library must not invoke the online LP')
+    monkeypatch.setattr('dace.context.frontier', no_online_solve)
+    agent = factory(pool, matrix, state, model, 'lp', .1)(42)
+    np.testing.assert_allclose(agent.floor, [.5, .2])
+    np.testing.assert_allclose(agent.begin_episode()[1], [1., 0.])
+    agent.end_episode(None, .4)
+    np.testing.assert_allclose(agent.begin_episode()[1], [.8, .2])
+    with pytest.raises(ValueError, match='another risk budget'):
+        factory(pool, matrix, state, model, 'lp', .2)
+    state['screening']['options'][1] = [0., 1.]
+    with pytest.raises(ValueError, match='Invalid frozen'):
+        factory(pool, matrix, state, model, 'lp', .1)
+
+
 def test_switch_after_sixteen_and_reset():
     a, b = policy('a'), policy('b')
     opp = switching(a, b, 'switch', 'line', 'fixed_switch')
@@ -36,7 +59,7 @@ def test_hazard_continuations_redraw_only_unresolved_transition():
 
 def test_first_episode_and_bandit_feedback():
     M = np.array([[1., -1.], [-1., 1.]])
-    agent = OnlineAgent([policy('a'), policy('b')], M, 0., 0., None, 'exp3',
+    agent = OnlineAgent([policy('a'), policy('b')], M, None, 0., None, 'exp3',
                         np.random.default_rng(42))
     choice, x = agent.begin_episode()
     np.testing.assert_allclose(x, [.5, .5])
@@ -64,7 +87,7 @@ def test_context_encoder_learns_frozen_policy_rows(tmp_path):
         mp.setattr(engine, 'payoff', lambda g,a,b,s,episodes,exact: (.4, 0., episodes))
         train_context(game, P, [], M, train, val, cfg, 7, tmp_path)
     model = load_context(game, P, cfg, tmp_path)
-    agent = OnlineAgent(P, M, 0., .1, model, 'lp', np.random.default_rng(2))
+    agent = OnlineAgent(P, M, None, .1, model, 'lp', np.random.default_rng(2))
     agent.begin_episode()
     agent.end_episode(np.ones((3, 3)), .4)
     _, x = agent.begin_episode()
@@ -121,7 +144,7 @@ def test_context_group_split_precedes_collection():
 @pytest.mark.parametrize('mode,expected', [('uniform', [.5, .5]), ('selfplay', [0., 1.])])
 def test_fixed_baselines_use_declared_strategy_from_first_episode(mode, expected):
     M = np.array([[1., 1.], [0., 0.]])
-    agent = OnlineAgent([policy('a'), policy('b')], M, 0., 0., None, mode,
+    agent = OnlineAgent([policy('a'), policy('b')], M, None, 0., None, mode,
                         np.random.default_rng(54))
     np.testing.assert_array_equal(agent.x_nash, [1., 0.])
     for _ in range(3):
@@ -133,7 +156,7 @@ def test_fixed_baselines_use_declared_strategy_from_first_episode(mode, expected
 def test_exact_reward_law_against_recursive_open_spiel_traversal(name):
     from collections import defaultdict
     from dace.engine import Game, payoff, rule_policy
-    from dace.context_poker import PokerRewardLaws
+    from dace.poker import PokerRewardLaws
     game = Game(name)
     actors = [rule_policy(game, str(i), 13 + i) for i in range(2)]
     exact = defaultdict(float)

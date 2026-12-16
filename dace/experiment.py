@@ -1,9 +1,10 @@
 """Run identity, reproducible seed streams and configuration shared by all commands."""
 from contextlib import contextmanager
-from hashlib import sha256
+from hashlib import sha256, file_digest
 from importlib.metadata import version
 import json
 import os
+import time
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 if os.name == 'nt':
@@ -24,6 +25,11 @@ def deployment_modes(method):
         'nash': ['nash', 'exp3', 'interpolation', 'lp'],
         'uniform': ['uniform'], 'selfplay': ['selfplay'], 'nash_standard': ['nash'],
     }.get(method, ['lp'])
+
+
+def file_hash(path):
+    with Path(path).open("rb") as f:
+        return file_digest(f, "sha256").hexdigest()
 
 
 def stream(seed, *labels):
@@ -48,9 +54,19 @@ def config(path):
 def write_text(path, text):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile('w', dir=path.parent, delete=False) as tmp:
+    with NamedTemporaryFile('w', encoding='utf-8', dir=path.parent, delete=False) as tmp:
         tmp.write(text)
-    os.replace(tmp.name, path)
+    try:
+        for attempt in range(7):
+            try:
+                os.replace(tmp.name, path)
+                break
+            except PermissionError:
+                if os.name != 'nt' or attempt == 6:
+                    raise
+                time.sleep(.05 * 2**attempt)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
 
 
 def json_file(path, value):
@@ -80,7 +96,7 @@ def locked_config(run, cfg):
 
 def initialize(cfg, method, seed):
     from dace.engine import Game
-    if method not in METHODS and method != 'relative':
+    if method not in METHODS:
         raise ValueError(f'Unknown population method {method}')
     if cfg['device'].startswith('cuda') and not torch.cuda.is_available():
         raise RuntimeError('Requested CUDA training device unavailable in this process.')
@@ -100,6 +116,14 @@ def initialize(cfg, method, seed):
         json_file(run / 'environment.json', env)
     return game, run
 
+
+
+def open_run(run):
+    cfg = config(run/'config_resolved.yaml')
+    game, expected = initialize(cfg, cfg['method'], cfg['seed'])
+    if expected.resolve() != run.resolve():
+        raise ValueError(f'Run path differs from resolved configuration: {expected}')
+    return game, cfg, require_final(run, cfg)
 
 
 def standard_psro_budgets(cfg):

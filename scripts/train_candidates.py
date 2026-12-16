@@ -3,81 +3,14 @@ import argparse
 from pathlib import Path
 
 import numpy as np
-import pyspiel
-from open_spiel.python import policy
-from open_spiel.python.algorithms import policy_aggregator, sequence_form_utils
 from scipy.optimize import linprog
 from scipy.sparse import csr_matrix, hstack, vstack
 
 from dace.engine import Game
-from dace.experiment import config, json_file, require_final
+from dace.experiment import config, file_hash, json_file, require_final
 from dace.lp import nash
-from dace.offline_candidates import file_hash
-from dace.population import load_population
-
-
-class ActorPolicy(policy.Policy):
-    def __init__(self, game, actor):
-        super().__init__(game.game, [0])
-        self.game_info = game
-        self.actor = actor
-        self.cached = {}
-
-    def action_probabilities(self, state, player_id=None):
-        key = state.information_state_string(0)
-        if key not in self.cached:
-            probs = self.actor.probs(*self.game_info.inputs(state, 0))
-            self.cached[key] = {action: float(probs[action]) for action in state.legal_actions(0)}
-        return self.cached[key]
-
-
-def audited_worst(game, wrapped, weights):
-    active = np.flatnonzero(weights)
-    aggregate = policy_aggregator.PolicyAggregator(game.game).aggregate(
-        [0], [[wrapped[i] for i in active], []], [weights[active], []])
-    table = {key: list(row.items()) for key, row in aggregate.policy[0].items()}
-    response = pyspiel.TabularBestResponse(game.game, 1, table)
-    return -response.value(game.game.new_initial_state().history_str())/game.scale
-
-
-def actor_sequences(game, role, actors, ids, actions, parents, flow):
-    inputs = {}
-
-    def visit(state):
-        if state.is_terminal():
-            return
-        if state.current_player() == role:
-            key = state.information_state_string(role)
-            if key not in inputs:
-                inputs[key] = game.inputs(state, role)
-        for action in state.legal_actions():
-            visit(state.child(action))
-
-    visit(game.game.new_initial_state())
-    observations, masks = map(np.stack, zip(*inputs.values()))
-    probs = np.stack([actor.batch_probs(observations, masks) for actor in actors], axis=-1)
-    plans = np.full((len(ids), len(actors)), np.nan)
-    plans[0] = 1.
-    for key, probabilities in zip(inputs, probs):
-        prior = plans[ids[parents[key]]]
-        for sequence in actions[key]:
-            action = sequence_form_utils.get_action_from_key(sequence)
-            plans[ids[sequence]] = prior*probabilities[action]
-    A, b = flow
-    if not np.allclose(A @ plans, b[:, None], atol=1e-7, rtol=0):
-        raise ArithmeticError('Invalid actor realization plans')
-    return plans
-
-
-def sequence_payoffs(game, own, rivals, matrix):
-    _, ids, actions, parents, payoffs, _ = sequence_form_utils.construct_vars(game.game)
-    flow = sequence_form_utils.construct_constraint_vars(parents, ids, actions)
-    P, Q = [actor_sequences(game, i, pool, ids[i], actions[i], parents[i], flow[i])
-            for i, pool in enumerate((own, rivals))]
-    G = payoffs[0].T @ P / game.scale
-    if not np.allclose(G.T @ Q, matrix, atol=1e-7, rtol=0):
-        raise ArithmeticError('Sequence-form payoffs disagree with frozen pool')
-    return G, flow[1]
+from dace.poker import ActorPolicy, audited_worst, sequence_payoffs
+from dace.checkpoints import load_population
 
 
 def fit_candidates(game, actors, gains, flow, matrix, rewards, reference, epsilon, extra, targets, wrappers):

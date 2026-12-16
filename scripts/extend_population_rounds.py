@@ -4,7 +4,8 @@ from pathlib import Path
 import shutil
 
 from dace.experiment import config, initialize, json_file, lock, require_final
-from dace.population import load_population, train_population
+from dace.checkpoints import load_population
+from dace.population import train_population
 
 
 def extend(source, cfg):

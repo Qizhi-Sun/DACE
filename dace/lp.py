@@ -6,7 +6,7 @@ from scipy.optimize import linprog
 
 
 class InfeasibleFrontier(ValueError):
-    """The requested floor exceeds the restricted game's security value."""
+    """No mixture satisfies all requested floors."""
 
 
 def _matrix(M):
@@ -52,13 +52,35 @@ class FrontierSolution:
     diagnostics: dict
 
 
+def padded_anchor(anchor, size):
+    """A warm-start mixture never assigns mass to actors discovered later."""
+    p = np.asarray(anchor, dtype=float)
+    if (p.ndim != 1 or not 0 < len(p) <= size or not np.isfinite(p).all()
+            or p.min() < 0 or abs(p.sum() - 1.) > 1e-8):
+        raise ValueError("Expected a warm-start probability vector over the first actors")
+    return np.pad(p, (0, size - len(p)))
+
+
+def relative_floor(M, anchor, sigma):
+    """Use the same payoff estimates as the LP, including every new risk column."""
+    M = _matrix(M)
+    if not np.isscalar(sigma) or not np.isfinite(sigma) or sigma < 0:
+        raise ValueError("Expected a finite nonnegative loss budget")
+    return padded_anchor(anchor, len(M)) @ M - sigma
+
+
 def solve_frontier(M, c, floor):
+    """Maximize c @ x over the simplex with M.T @ x >= floor, one bound per column."""
     M = _matrix(M)
     c = np.asarray(c, dtype=np.float64)
     n, m = M.shape
-    if c.shape != (n,) or not np.isfinite(c).all() or not np.isfinite(floor):
-        raise ValueError("expected a finite objective per row and a finite floor")
-    out = linprog(-c, A_ub=-M.T, b_ub=np.full(m, -floor), A_eq=[np.ones(n)],
+    floor = np.asarray(floor, dtype=np.float64)
+    if floor.ndim == 0:  # Uniform thresholds are still used in independent benchmarks.
+        floor = np.full(m, floor.item())
+    if (c.shape != (n,) or not np.isfinite(c).all()
+            or floor.shape != (m,) or not np.isfinite(floor).all()):
+        raise ValueError("expected a finite objective per row and one finite floor per risk column")
+    out = linprog(-c, A_ub=-M.T, b_ub=-floor, A_eq=[np.ones(n)],
                   b_eq=[1.], bounds=(0., None), method="highs")
     if out.status == 2:
         raise InfeasibleFrontier(out.message)
@@ -71,8 +93,8 @@ def solve_frontier(M, c, floor):
     mu = np.maximum(0., mu)
     eta = float(np.max(c + M @ mu))
     value = float(c @ x)
-    dual_value = eta - floor * mu.sum()
-    min_slack = float(np.min(x @ M) - floor)
+    dual_value = eta - float(floor @ mu)
+    min_slack = float(np.min(x @ M - floor))
     gap = float(dual_value - value)
     if min_slack < -1.01e-7 or abs(gap) > 1e-6 * max(1., abs(dual_value), abs(value)):
         raise ArithmeticError(f"frontier residual exceeds tolerance: gap={gap}, slack={min_slack}")

@@ -14,12 +14,12 @@ from dace.context import load_context, OnlineAgent
 from dace.controlled import opponent_suite
 from dace.engine import Game, play
 from dace.evaluation import as_csv
-from dace.experiment import config, json_file, lock, require_final, stream
+from dace.experiment import config, file_hash, json_file, lock, require_final, stream
 from dace.lp import nash
-from dace.offline_candidates import file_hash, load_candidate_agent
-from dace.population import load_population
+from dace.offline_candidates import load_candidate_agent
+from dace.checkpoints import load_population
 from scripts.evaluate_controlled import PAIRED_CASES
-from scripts.train_candidates import sequence_payoffs, audited_worst, ActorPolicy
+from dace.poker import sequence_payoffs, audited_worst, ActorPolicy
 
 
 def evaluate(run, output, mode, library, risk_bank, matches, horizon):
@@ -49,7 +49,7 @@ def evaluate(run, output, mode, library, risk_bank, matches, horizon):
             if (bank.ndim != 2 or bank.shape[1] <= M.shape[1] or not np.isfinite(bank).all()
                     or not np.array_equal(bank[:, :M.shape[1]], M)):
                 raise ValueError('Augmented risk bank must contain the complete original matrix as its prefix')
-        agent = OnlineAgent(P, bank, ref, .025, load_context(game, P, dict(cfg,device='cpu'),run),
+        agent = OnlineAgent(P, bank, snapshot['anchor'], .025, load_context(game, P, dict(cfg,device='cpu'),run),
                             'lp', np.random.default_rng(0))
     cases, opponents, _ = opponent_suite(game)
     payoffs = {b.policy_id: np.array([game.exact_tree.evaluate(a,b)[0] for a in P]) for b in opponents}

@@ -1,94 +1,28 @@
 """Frozen policy populations, incremental payoff tables and stage-level restart."""
-import csv
-import hashlib
-import io
-import json
-import os
-import shutil
 from pathlib import Path
-from tempfile import NamedTemporaryFile, TemporaryDirectory
+from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from dace.engine import load_policy, payoff, save_policy, uniform_policy
-from dace.experiment import METHODS, json_file, lock, standard_psro_budgets, stream, write_text
-from dace.lp import nash, sequence_game_value, solve_frontier
-from dace.ppo import train_br, train_selfplay
+from dace.engine import payoff, uniform_policy
+from dace.experiment import METHODS, json_file, lock, standard_psro_budgets, stream
+from dace import checkpoints as store
+from dace.lp import nash, padded_anchor, relative_floor, sequence_game_value, solve_frontier
+from dace.ppo import train_br, train_relative_rival, train_selfplay
 from dace.scheduler import TaskScheduler
 
 
-def _read(path):
-    return json.loads(path.read_text())
+def _frontiers(M, R, anchor, grid):
+    baseline = relative_floor(M, anchor, 0.)
+    return [solve_frontier(M, c, baseline - eps) for c in R.T for eps in grid]
 
 
-def _digest(path):
-    with path.open("rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest()
-
-
-def _fingerprint(obj):
-    return hashlib.sha256(json.dumps(obj, sort_keys=True, default=str).encode()).hexdigest()
-
-
-def population_checkpoints(run):
-    return [_read(p) for p in sorted((Path(run) / "checkpoints").glob("*.json"))]
-
-
-def _version_path(version, suffix):
-    return f"{int(version):04d}.{suffix}"
-
-
-def _latest(run):
-    checkpoints = sorted((Path(run) / "checkpoints").glob("*.json"))
-    return _read(checkpoints[-1]) if checkpoints else None
-
-
-def _groups(run, snap):
-    assets = {}
-    for key, record in snap["registry"].items():
-        path = run / record["path"]
-        if _digest(path) != record["sha256"]:
-            raise ValueError(f"policy checksum differs for {path}")
-        policy = load_policy(path)
-        if policy.policy_id != key:
-            raise ValueError(f"policy identity differs for {path}")
-        assets[key] = policy
-    return tuple([assets[i] for i in snap[name]] for name in ("P", "Q", "T"))
-
-
-def load_population(run, version=None):
-    run = Path(run)
-    snap = _latest(run) if version is None else _read(run / "checkpoints" / _version_path(version, "json"))
-    if not snap:
-        raise FileNotFoundError(f"no committed population checkpoint in {run}")
-    P, Q, T = _groups(run, snap)
-    with np.load(run / snap["matrices"], allow_pickle=False) as data:
-        M, R = data["M"], data["R"]
-    return P, Q, T, M, R, snap["v_ref"]
-
-
-def _frontiers(M, R, v_eff, grid):
-    return [solve_frontier(M, c, v_eff - eps) for c in R.T for eps in grid]
-
-
-def _frontier_link(sol, target, eps, v_eff):
-    return dict(target=target, epsilon=float(eps), floor=float(v_eff - eps),
+def _frontier_link(sol, target, eps, baseline):
+    return dict(target=target, epsilon=float(eps), floor=(baseline - eps).tolist(),
                 value=sol.value, **sol.diagnostics)
 
 
-def _register(run, registry, policies):
-    for policy in policies:
-        key = policy.policy_id
-        if key in registry:
-            continue
-        # The id may contain path separators from externally generated target names.
-        rel = Path("policies") / (_fingerprint(key) + ".pt")
-        (run / rel).parent.mkdir(parents=True, exist_ok=True)
-        save_policy(policy, run / rel)
-        registry[key] = {"path": str(rel), "sha256": _digest(run / rel)}
-
-
-def _update_tables(game, cfg, seed, P, Q, T, previous, registry):
+def _update_tables(game, cfg, seed, P, Q, T, previous, registry, sampler=None):
     cache = {}
     if previous is not None:
         for tag, opponents in (("M", previous["Q_ids"]), ("R", previous["T_ids"])):
@@ -110,8 +44,12 @@ def _update_tables(game, cfg, seed, P, Q, T, previous, registry):
                 key = (a.policy_id, b.policy_id)
                 if key not in cache:
                     eval_seed = stream(seed, "payoff", tag, i, j)
-                    mean, var, count = payoff(game, a, b, eval_seed, cfg["payoff_eval_episodes"],
-                                              exact=cfg["exact_payoffs"])
+                    count = cfg["payoff_eval_episodes"]
+                    if sampler is None:
+                        mean, var, count = payoff(game, a, b, eval_seed, count, exact=cfg["exact_payoffs"])
+                    else:
+                        draws = sampler.draw([a], [1.], b, eval_seed, count)
+                        mean, var = draws.mean(), draws.var(ddof=1) if count > 1 else 0.
                     cache[key] = (mean, var, count, eval_seed)
                     eval_count += int(count)
                 for arr, value in zip(arrays, cache[key]):
@@ -120,42 +58,18 @@ def _update_tables(game, cfg, seed, P, Q, T, previous, registry):
     return tables, eval_count
 
 
-def _npz_save(path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(dir=path.parent, delete=False) as f:
-        np.savez_compressed(f, **data)
-    os.replace(f.name, path)
-
-
-def _refresh(run):
-    """Rebuild derived files from atomic checkpoint commits after interrupted writes."""
-    snapshots = population_checkpoints(run)
-    if not snapshots:
-        return
-    last = snapshots[-1]
-    json_file(run / "population_state.json", last)
-    json_file(run / "policy_registry.json", last["registry"])
-    logs = (event for s in snapshots for event in s["oracle_events"])
-    write_text(run / "oracle_log.jsonl", "".join(json.dumps(e, allow_nan=False) + "\n" for e in logs))
-    csv_out = io.StringIO()
-    fields = ["version", "stage", "block", "target", "epsilon", "floor", "value",
-              "solver_status", "solver_message", "min_slack", "dual_gap", "mu_l1"]
-    writer = csv.DictWriter(csv_out, fieldnames=fields)
-    writer.writeheader()
-    for s in snapshots:
-        for row in s["frontiers"]:
-            writer.writerow(dict(version=s["version"], stage=s["stage"], block=s["block"], **row))
-    write_text(run / "training_frontier.csv", csv_out.getvalue())
-
-
 class _Population:
     def __init__(self, game, cfg, seed, run):
         self.game, self.cfg, self.seed, self.run = game, cfg, seed, run
-        snap = self.snap = _latest(run)
+        snap = self.snap = store.latest(run)
         self.registry = {} if not snap else snap["registry"].copy()
         self.tables = None
+        self.sampler = None
+        if not cfg["exact_payoffs"] and game.name in ("kuhn_poker", "leduc_poker"):
+            from dace.poker import PokerSampler
+            self.sampler = PokerSampler(game)
         if snap:
-            self.P, self.Q, self.T = _groups(run, snap)
+            self.P, self.Q, self.T = store.groups(run, snap)
             self.scheduler = TaskScheduler.from_state(snap["scheduler"])
             with np.load(run / snap["matrices"], allow_pickle=False) as data:
                 self.tables = dict(data)
@@ -164,38 +78,48 @@ class _Population:
             self.scheduler = None
 
     def refresh_tables(self):
-        _register(self.run, self.registry, self.P + self.Q + self.T)
+        store.register(self.run, self.registry, self.P + self.Q + self.T)
         self.tables, self.eval_count = _update_tables(
-            self.game, self.cfg, self.seed, self.P, self.Q, self.T, self.tables, self.registry)
+            self.game, self.cfg, self.seed, self.P, self.Q, self.T, self.tables, self.registry, self.sampler)
 
     def checkpoint(self, stage, block, reference, source, events):
         M, R = self.tables["M"], self.tables["R"]
         x, y, v = nash(M)
         if reference is None:  # internal warm cache before the common reference is known
             reference = v
-        v_eff = min(reference, v)
-        grid = self.cfg["risk_grid"]
-        solutions = _frontiers(M, R, v_eff, grid)
         prev = self.snap
+        # Warm checkpoints have provisional anchors. The last warm x is immutable thereafter.
+        anchor = x.tolist() if stage in ("init", "warm", "selfplay") else prev["anchor"]
+        baseline = relative_floor(M, anchor, 0.)
+        grid = self.cfg["risk_grid"]
+        solutions = _frontiers(M, R, anchor, grid)
         version = prev["version"] + 1 if prev else 0
-        rel = "matrices/" + _version_path(version, "npz")
-        _npz_save(self.run / rel, self.tables)
+        rel = "matrices/" + store.version_path(version, "npz")
+        store.save_matrices(self.run / rel, self.tables)
         snap = dict(version=version, stage=stage, block=block,
                     n=len(self.P), m=len(self.Q), matrices=rel,
                     P=[p.policy_id for p in self.P], Q=[p.policy_id for p in self.Q],
                     T=[p.policy_id for p in self.T], registry=self.registry,
-                    v_ref=reference, v_eff=v_eff, shortfall=reference-v_eff,
+                    v_ref=reference, anchor=anchor, baseline=baseline.tolist(),
                     reference_source=source, v_ne=v, x_ne=x.tolist(), y_ne=y.tolist(),
                     scheduler=self.scheduler.state(),
                     payoff_evaluation_count=self.eval_count,
                     payoff_evaluation_unit="terminal_histories" if self.cfg["exact_payoffs"] else "episodes",
                     total_br_steps=(prev["total_br_steps"] if prev else 0) + sum(e["steps"] for e in events),
                     oracle_events=events, frontiers=[
-                        _frontier_link(sol, self.T[t // len(grid)].policy_id, grid[t % len(grid)], v_eff)
+                        _frontier_link(sol, self.T[t // len(grid)].policy_id, grid[t % len(grid)], baseline)
                         for t, sol in enumerate(solutions)])
-        json_file(self.run / "checkpoints" / _version_path(version, "json"), snap)
+        if (self.cfg.get("screening") and stage == "risk_b"
+                and block + 1 == self.cfg["expansion_blocks"]):
+            from dace.offline_candidates import screen_options
+            snap["screening"] = screen_options(
+                self.sampler, self.P, self.Q, anchor, solutions, snap["T"],
+                grid[0], self.cfg["screening"], self.seed)
+        json_file(self.run / "checkpoints" / store.version_path(version, "json"), snap)
         self.snap = snap
-        _refresh(self.run)
+        # JSON checkpoints are the source of truth. Publish cumulative tables once per block.
+        if stage in ("risk_b", "selfplay", "standard_nash"):
+            store.publish(self.run)
 
     def start(self, targets):
         self.T = list(targets)
@@ -236,17 +160,22 @@ class _Population:
         self.checkpoint(stage, block, reference, source, [ea, eb])
 
     def expand_a(self, method, stage, block):
-        x, y, v = nash(self.tables["M"])
+        x, y = map(np.asarray, (self.snap["x_ne"], self.snap["y_ne"]))
         grid = self.cfg["risk_grid"]
         reference = self.snap["v_ref"]
-        v_eff = min(reference, v)
-        before = _frontiers(self.tables["M"], self.tables["R"], v_eff, grid)
+        anchor = self.snap["anchor"]
+        before = _frontiers(self.tables["M"], self.tables["R"], anchor, grid)
         opponents, weights = self.Q, y
         if method == "uniform":
             weights = np.full(len(self.Q), 1. / len(self.Q))
         task = None
         if stage == "adaptive_a" and method in ("dace", "random_task", "target_only"):
-            task = self.scheduler.select(uniform=method == "random_task")
+            if self.cfg.get("cycle_targets") and method != "random_task":
+                cycle, pos = divmod(block, len(self.T))
+                rng = np.random.default_rng(stream(self.seed, "cycle", cycle))
+                task = int(rng.permutation(len(self.T))[pos])
+            else:
+                task = self.scheduler.select(uniform=method == "random_task")
             k, budget = divmod(task, len(grid))
             target, sol = self.T[k], before[task]
             if method == "target_only":
@@ -259,21 +188,44 @@ class _Population:
         self.refresh_tables()
         M, R = self.tables["M"], self.tables["R"]
         # Hold all constraints, targets, and their weights fixed across the added row.
-        after = _frontiers(M, R, v_eff, grid)
+        after = _frontiers(M, R, anchor, grid)
         gains = np.asarray([new.value - old.value for new, old in zip(after, before)])
         if gains.min() < -1e-6:
             raise ArithmeticError("a fixed-floor frontier fell after adding a feasible choice")
-        event.update(C=float(gains.mean()), gains=gains.tolist(), gain_v_eff=v_eff,
+        event.update(C=float(gains.mean()), gains=gains.tolist(), anchor=anchor,
                      gain_order="target_major_budget_minor", pre_nash=x.tolist())
         if task is not None:
             delta = R[-1, k] + M[-1] @ sol.mu - sol.eta
             normalized_delta = float(delta / (1. + sol.mu.sum()))
             self.scheduler.update(task, normalized_delta, gains[task])
             event.update(task_id=task, target_id=target.policy_id, epsilon=grid[budget],
-                         floor=v_eff-grid[budget], x=sol.x.tolist(), mu=sol.mu.tolist(), eta=sol.eta,
+                         floor=relative_floor(M, anchor, grid[budget]).tolist(),
+                         risks=self.snap["Q"], x=sol.x.tolist(), mu=sol.mu.tolist(), eta=sol.eta,
                          Z=float(1. + sol.mu.sum()), delta=float(delta), normalized_delta=normalized_delta,
                          F_before=sol.value, F_after=after[task].value, **sol.diagnostics)
         self.checkpoint(stage, block, reference, self.snap["reference_source"], [event])
+
+    def challenge(self, method, stage, block):
+        """First challenge the new actor, then the re-solved mixture on the enlarged bank."""
+        prior, = self.snap["oracle_events"]
+        k = self.snap["T"].index(prior["target_id"])
+        sigma = prior["epsilon"]
+        M = self.tables["M"]
+        anchor = padded_anchor(self.snap["anchor"], len(self.P))
+        if stage == "risk_actor":
+            mix = np.zeros(len(self.P))
+            mix[-1] = 1.
+        else:
+            mix = solve_frontier(M, self.tables["R"][:, k], relative_floor(M, anchor, sigma)).x
+        name = f"{method}.s{self.seed}.{stage}.{block}"
+        seed = stream(self.seed, "population", stage, block, 1)
+        steps = self.cfg["br_steps"]
+        rival, stats = train_relative_rival(self.game, self.P, anchor, mix, steps, seed, self.cfg, name)
+        event = dict(stage=stage, block=block, player=1, policy_id=name, seed=seed, steps=steps,
+                     stats=stats, matrix_version=self.snap["version"], target_id=prior["target_id"],
+                     epsilon=sigma, anchor=anchor.tolist(), challenged=mix.tolist(),
+                     opponents=self.snap["P"] * 2, w=(np.r_[anchor, mix] * .5).tolist())
+        self.add_rival(rival, event, stage, block)
 
     def expand_b(self, method, block):
         x, _, _ = nash(self.tables["M"])
@@ -281,10 +233,13 @@ class _Population:
             x = np.full(len(self.P), 1. / len(self.P))
         b, event = self.train(method, "risk_b", block, self.P, x, 1,
                               own=self.Q if method == "psd" else None)
+        self.add_rival(b, event, "risk_b", block)
+
+    def add_rival(self, b, event, stage, block):
         self.Q.append(b)
         self.scheduler.new_risk()
         self.refresh_tables()
-        self.checkpoint("risk_b", block, self.snap["v_ref"], self.snap["reference_source"], [event])
+        self.checkpoint(stage, block, self.snap["v_ref"], self.snap["reference_source"], [event])
 
 
 def _oracle_mixture(target, risks, mu, registry):
@@ -309,49 +264,16 @@ def _exact_reference(game):
     return None, "shared_warmstart_security_value"
 
 
-def _copy_asset(src, dest):
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if not dest.exists():
-        # Both manifests point to immutable files, usually on the same filesystem.
-        try:
-            os.link(src, dest)
-        except OSError:
-            with NamedTemporaryFile(dir=dest.parent, delete=False) as f:
-                with src.open("rb") as source:
-                    shutil.copyfileobj(source, f)
-            os.replace(f.name, dest)
-
-
-def _import_warm(cache, run, reference, source, grid):
-    last = _latest(run)
-    cursor = last["version"] if last else -1
-    for snap in population_checkpoints(cache):
-        if snap["version"] <= cursor:
-            continue
-        for asset in snap["registry"].values():
-            _copy_asset(cache / asset["path"], run / asset["path"])
-        rel = snap["matrices"]
-        _copy_asset(cache / rel, run / rel)
-        v_eff = min(reference, snap["v_ne"])
-        if v_eff != snap["v_eff"]:
-            with np.load(run / rel, allow_pickle=False) as data:
-                solutions = _frontiers(data["M"], data["R"], v_eff, grid)
-            snap["frontiers"] = [_frontier_link(s, snap["T"][i // len(grid)], grid[i % len(grid)], v_eff)
-                                 for i, s in enumerate(solutions)]
-        snap.update(v_ref=reference, reference_source=source, v_eff=v_eff, shortfall=reference-v_eff)
-        json_file(run / "checkpoints" / _version_path(snap["version"], "json"), snap)
-    _refresh(run)
-
-
 def _warm_cache(game, cfg, seed, run, targets, signature):
     cache = run.parent.parent / "_warmstart" / str(seed) / signature
     with lock(cache / ".population.lock"):
         pop = _Population(game, cfg, seed, cache)
         ref_file = cache / "reference.json"
         if ref_file.exists():
-            ref = _read(ref_file)
+            ref = store.read(ref_file)
             return cache, ref["v_ref"], ref["source"]
-        reference, source = _exact_reference(game)
+        reference, source = (_exact_reference(game) if cfg["exact_payoffs"]
+                             else (None, "shared_warmstart_security_value"))
         pop.warm(targets, reference)
         if reference is None:
             reference = pop.snap["v_ne"]
@@ -362,7 +284,7 @@ def _warm_cache(game, cfg, seed, run, targets, signature):
 def _selfplay(game, cfg, seed, run, targets, signature):
     pop = _Population(game, cfg, seed, run)
     if pop.snap:
-        _refresh(run)
+        store.publish(run)
         return
     reference, source = _exact_reference(game)
     if reference is None:
@@ -391,6 +313,13 @@ def _validate(cfg, method, targets):
     grid = np.asarray(cfg["risk_grid"], dtype=float)
     if grid.ndim != 1 or not len(grid) or not np.isfinite(grid).all() or np.any(grid < 0):
         raise ValueError("risk_grid must contain finite, nonnegative budgets")
+    if cfg.get("cycle_targets") and len(grid) != 1:
+        raise ValueError("Cyclic targets require exactly one risk budget")
+    if hp := cfg.get("screening"):
+        if (len(grid) != 1 or cfg["exact_payoffs"] or cfg["game"] not in ("kuhn_poker", "leduc_poker")
+                or cfg["expansion_blocks"] < 1 or min(hp["calibration_hands"], hp["audit_hands"]) < 2
+                or not 0 < hp["min_share"] <= 1 or not np.isfinite(hp["margin_se"]) or hp["margin_se"] < 0):
+            raise ValueError("Screening requires sampled poker, one budget and valid audit parameters")
     if min(cfg["expansion_blocks"], cfg["warmstart_br_rounds"]) < 0 or cfg["br_steps"] <= 0:
         raise ValueError("invalid oracle training budget")
 
@@ -403,25 +332,27 @@ def train_population(game, cfg, method, seed, run, targets):
         # Include the serialized targets to distinguish regenerated banks sharing display ids.
         with TemporaryDirectory(dir=run) as tmp:
             target_assets = {}
-            _register(Path(tmp), target_assets, targets)
+            store.register(Path(tmp), target_assets, targets)
         settings = {k: v for k, v in cfg.items()
                     if k not in ("method", "methods", "seed", "seeds", "output_root")}
         target_keys = [(p.policy_id, target_assets[p.policy_id]["sha256"]) for p in targets]
-        signature = _fingerprint([str(game.game), settings, seed, target_keys])
+        signature = store.fingerprint(["column-floor-v1", str(game.game), settings, seed, target_keys])
         identity = dict(signature=signature, method=method, seed=int(seed))
         path = run / "population_identity.json"
-        if path.exists() and _read(path) != identity:
+        if path.exists() and store.read(path) != identity:
             raise ValueError(f"existing population inputs differ at {run}; choose another output directory")
         json_file(path, identity)
         if method == "selfplay":
             _selfplay(game, cfg, seed, run, targets, signature)
         else:
-            cursor = _latest(run)
+            cursor = store.latest(run)
             warm = cfg["warmstart_br_rounds"]
             if cursor is None or cursor["version"] < warm:
                 cache, reference, source = _warm_cache(game, cfg, seed, run, targets, signature)
-                _import_warm(cache, run, reference, source, cfg["risk_grid"])
+                store.import_warm(cache, run, reference, source)
             pop = _Population(game, cfg, seed, run)
+            if "anchor" not in pop.snap:
+                raise ValueError("Cannot resume a pre-column-floor population")
             completed = pop.snap["version"] - warm
             if method == "nash_standard":
                 budgets = standard_psro_budgets(cfg)
@@ -429,11 +360,15 @@ def train_population(game, cfg, method, seed, run, targets):
                     pop.add_nash_pair(method, "standard_nash", i, pop.snap["v_ref"],
                                       pop.snap["reference_source"], budgets[i])
             else:
+                paired = cfg.get("relative_search") and method in ("dace", "target_only", "random_task")
+                stages = ("adaptive_a", "risk_actor", "risk_b") if paired else ("equilibrium_a", "adaptive_a", "risk_b")
                 for i in range(completed, 3 * cfg["expansion_blocks"]):
-                    stage = ("equilibrium_a", "adaptive_a", "risk_b")[i % 3]
-                    if stage == "risk_b":
+                    stage = stages[i % 3]
+                    if paired and stage.startswith("risk_"):
+                        pop.challenge(method, stage, i // 3)
+                    elif stage == "risk_b":
                         pop.expand_b(method, i // 3)
                     else:
                         pop.expand_a(method, stage, i // 3)
-            _refresh(run)
-    return load_population(run)
+            store.publish(run)
+    return store.load_population(run)
