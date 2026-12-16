@@ -33,7 +33,6 @@ def test_lp_drives_real_ppo_then_challenges_and_resumes(tmp_path, monkeypatch):
     from dace import population as pop
     from dace.engine import Game, rule_policy
     from dace.experiment import config
-    from dace.lp import padded_anchor
 
     cfg = config('configs/leduc_dace_smoke.yaml')
     cfg.update(game='kuhn_poker', expansion_blocks=2, br_steps=64)
@@ -89,12 +88,10 @@ def test_lp_drives_real_ppo_then_challenges_and_resumes(tmp_path, monkeypatch):
         assert len(e['mu']) == M.shape[1]
     last = snapshots[-1]
     assert (last['n'], last['m']) == (4, 6)
-    P, _, _, M, _, _ = store.load_population(tmp_path)
-    options = np.array(last['screening']['options'])
-    np.testing.assert_allclose(options[0], padded_anchor(last['anchor'], len(P)))
-    assert (options @ M >= relative_floor(M, last['anchor'], .025) - 1e-7).all()
-    for entry in last['screening']['candidates']:
-        assert len(entry['audit']['columns']) == 6
+    P, M = store.deployment_inputs(tmp_path, last)
+    assert 'screening' not in last
+    np.testing.assert_allclose(last['baseline'], relative_floor(M, last['anchor'], 0.))
+    assert len(P) == 4
     pop.train_population(*args)
     assert len(calls) == 2
 

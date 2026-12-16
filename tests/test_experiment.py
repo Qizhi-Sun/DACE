@@ -2,7 +2,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from dace.experiment import config, stream, deployment_modes, locked_config
+from dace.experiment import config, stream, locked_config
+from dace.deployment import deployment_modes
 from dace.evaluation import independent_frontier, summarize, intervals
 import pandas as pd
 

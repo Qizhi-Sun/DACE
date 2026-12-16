@@ -1,6 +1,5 @@
 """Roll out ordinary deployment policies, then independently audit their chosen mixtures."""
 import argparse
-from copy import copy
 import json
 from pathlib import Path
 
@@ -10,13 +9,14 @@ from scipy.optimize import linprog
 from scipy.sparse import csr_matrix
 import torch
 
-from dace.context import load_context, OnlineAgent
+from dace.context import load_context
+from dace.deployment import OnlineAgent
 from dace.controlled import opponent_suite
 from dace.engine import Game, play
 from dace.evaluation import as_csv
 from dace.experiment import config, file_hash, json_file, lock, require_final, stream
 from dace.lp import nash
-from dace.offline_candidates import load_candidate_agent
+from experiments.candidates import load_candidate_agent
 from dace.checkpoints import load_population
 from scripts.evaluate_controlled import PAIRED_CASES
 from dace.poker import sequence_payoffs, audited_worst, ActorPolicy
@@ -84,9 +84,7 @@ def evaluate(run, output, mode, library, risk_bank, matches, horizon):
             seed_key = 'controlled-switch-pair' if name in PAIRED_CASES else f'controlled-{name}'
             for match in range(matches):
                 key = stream(seed,'test-match',seed_key,horizon,match)
-                player = copy(agent)
-                player.rng = np.random.default_rng(stream(key,'a'))
-                player.reset()
+                player = agent.new_match(stream(key, 'a'))
                 state = scenarios[name].start(stream(key,'b')) if name in scenarios else None
                 rival_rng = np.random.default_rng(stream(key,'b'))
                 for episode in range(1,horizon+1):

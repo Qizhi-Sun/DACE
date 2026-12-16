@@ -1,6 +1,8 @@
-# DACE 当前实现｜逐对手安全底线与 LP 指导的种群扩张
+# DACE 当前实现｜离线 LP 指导扩张，在线 LP 求解元策略
 
-主配置是 [leduc_dace.yaml](../configs/leduc_dace.yaml)。只需记住一句话，**先用现有种群求出能做到的最好混合，再让 LP 告诉下一套策略应该多练谁。** 训练出的新策略先进入研究种群，部署时只从独立审核过的混合中选。
+主配置是 [leduc_dace.yaml](../configs/leduc_dace.yaml)。两次线性规划共用逐对手安全底线。**离线已知训练目标，读取对偶变量决定新策略练谁。在线面对未知对手，用历史估计下一手的收益，用原问题的最优解分配各个 Actor 的出场概率。** 元策略就是这个概率向量。
+
+> 版本对照见 Git。`76d419e` 用训练中的动态乘子和单候选回退，`c23c031` 已恢复离线 LP，但部署仍对冻结候选排序。以下介绍逐手在线求解版。历史测量不能当作这一版的结果。
 
 ## 1. 一个真实扩张块
 
@@ -46,19 +48,60 @@ $$
 | 1 | 固定 17 个目标，双方均匀策略起步，4 轮响应后冻结 $p_0$ | [目标库](../dace/banks.py)、[种群](../dace/population.py) |
 | 2 | 逐轮打乱 17 个目标，各取一次，共 3 轮。对当前任务求 LP 并训练一个我方响应 | [种群](../dace/population.py) 的 `expand_a`、[PPO](../dace/ppo.py) |
 | 3 | 新行入库，第一个反制针对原始 Actor，加入其风险列后重解同一任务，第二个反制针对重解后的混合 | `challenge` 与 `train_relative_rival` |
-| 4 | 51 块后我方 56 行，风险库 107 列，目标库 17 列。对全部目标重新求解，按最终风险库独立校准、审核及去重 | [冻结名单](../dace/offline_candidates.py) 的 `screen_options` |
-| 5 | 训练历史预测器。首手用基准，以后按预测收益对冻结混合排序，选定混合再抽一个 Actor 完成整手 | [上下文和执行](../dace/context.py) |
-| 6 | 完整博弈精确复核、独立对局和报告。精确值不回写筛选流程 | [评价](../dace/evaluation.py)、[报告](../scripts/report.py) |
+| 4 | 51 块后冻结 56 个我方 Actor 及 $56\times107$ 的风险收益矩阵。17 个目标用于离线扩张 | [检查点](../dace/checkpoints.py) |
+| 5 | 用训练对手采集历史，给每个 Actor 估计下一手的收益作为监督标签。按验证误差选定并冻结 GRU 参数 | [历史预测](../dace/context.py) |
+| 6 | 每场首手使用基准，随后逐手求 LP，从解中抽取一名 Actor 打完整手 | [部署](../dace/deployment.py) |
+| 7 | 记录每手的出场分布，独立复核完整博弈风险，生成报告 | [评价](../dace/evaluation.py)、[复核](../dace/poker.py)、[报告](../scripts/report.py) |
 
 **反制如何训练。** 对待检查分布 $x$，有一半机会遇到基准并反转 B 的回报，另一半遇到 $x$ 并使用正常回报。B 看不到分支，其期望训练回报为 $[u(p_0,b)-u(x,b)]/2$。新列可能暴露某个原始策略的弱点，也可能只在特定混合下起作用。每个响应均为 100,000 个受训方决策步。每块共三个响应，含热启动的正式预算为每种子 16,100,000 步，另计目标库、收益测量与评估。
 
-**为什么审核混合。** 受约束的变量是 $x$。单个 Actor 即使单独超限，也可能与其他策略互补。最终每个目标产生一个混合候选，另保留基准，因此部署选项最多 18 个。对每个候选，每列用 8,192 手配对采样校准。令 $U$ 为各列平均损失加两倍标准误后的最大值。若 $U$ 超过门槛，候选份额取 $0.9\sigma/U$，剩余份额交给基准。固定份额后重新用每列 16,384 手审核整套混合。候选份额至少 5% 且复核最大值不超限才保留。这里的经验余量不提供完整博弈的安全证明。
+## 4. 跟踪一场对局
 
-主配置的 `lp`、`no_history`、`random_context` 都在审核后的名单中选择。`argmax` 为无约束对照，可能越线。只有未启用 `screening` 的多预算基准才在对局中在线求 LP。训练和部署没有共享在线反馈。完整博弈的可利用度增幅比较两个策略各自的最坏收益，逐对手退化比较同一对手下的差值，两者应分开读。
+**开局。** 从检查点读取己方策略、冻结矩阵 $M$ 和基准 $p_0$，校验策略顺序、指纹与基准收益。给 $p_0$ 补零至 56 维得到 $\bar p_0$，预先计算 107 条底线。首手按 $\bar p_0$ 抽一次，整手都用抽中的策略。每场重新初始化历史。
 
-## 4. 从哪看数据
+**结算。** 门控循环网络（GRU）读取已结束这一手的可见轨迹、实际出场的 Actor 编号和归一化收益，更新历史状态。训练预测器时，采集历史的出场分布是一半最终矩阵的 Nash 加一半均匀分布，用来增加样本覆盖。这个采样分布不参与部署。部署时网络参数、种群和矩阵均保持冻结。
 
-运行方法见 [README](../README.md)。主线输出为 `outputs_lp/leduc/dace/<seed>/`。配置与种群指纹不一致时拒绝续跑。每个响应后都有检查点，中断后重跑原命令即可。文件读写和校验集中在 [checkpoints.py](../dace/checkpoints.py)，通用配置、锁、随机种子和哈希集中在 [experiment.py](../dace/experiment.py)，扑克采样和完整博弈核算集中在 [poker.py](../dace/poker.py)。
+**下一手。** 各预测器对 56 个 Actor 分别预测下一手收益，按 Actor 取平均得到 $\hat c_t$。只用已经结算的历史，每手重新求
+
+$$
+x_t \in \arg\max_{x\in\Delta^{56}} \hat c_t^\top x
+\quad\text{满足}\quad
+M^\top x\ge M^\top\bar p_0-0.025\,\mathbf 1.
+$$
+
+再按 $x_t$ 抽一次。$p_0$ 决定底线，没有最低出场份额。求解失败或数值检查不通过时，记录原因，这手用 $\bar p_0$，下手重新尝试。部署无需加载 $R$、训练目标或风险对手的模型，也不接收对手身份、隐藏手牌和评测标签。
+
+**能否同时选用多个新策略？** [回归测试](../tests/test_deployment.py) 使用一个可以手算的例子。基准和两名新策略的风险收益如下，预算取零。
+
+| 策略 | 风险对手 1 | 风险对手 2 | 本手预测收益 |
+|---|---:|---:|---:|
+| 基准 | 0 | 0 | 0 |
+| A | −0.2 | 0.3 | 0.4 |
+| B | 0.3 | −0.2 | 0.3 |
+
+只从基准挪份额给 A，第一列会跌破零。只给 B，第二列会跌破零。两者一起上场就能互补。若 A 占 $a$，B 占 $b$，第一列要求 $0.2a\le0.3b$，又有 $a+b\le1$，故 $a\le0.6$。A 的预测收益更高，令 $a=0.6,b=0.4$，第二列收益为 $0.1$，预测收益达到 $0.36$。下一手若预测偏好反转，解变为 $(0,0.4,0.6)$。这是构造的测试，实际实验中多手也可能得到同一最优解。
+
+小预算运行后，可从项目根目录执行下面的 Python 示例。
+
+~~~python
+from dace.deployment import load_online_agent
+from dace.engine import Game, play, uniform_policy
+
+game = Game("leduc_poker")
+agent = load_online_agent("outputs_online_lp_smoke/leduc/dace/11", seed=7)
+opponent = uniform_policy(game, "demo")
+for hand in range(4):
+    i, x = agent.begin_episode()
+    trace, reward = play(game, agent.actors[i], opponent, seed=100 + hand)
+    agent.end_episode(trace, reward)
+    print(hand + 1, i, x, agent.last_lp)
+~~~
+
+主方法为 `lp`。`no_history` 和 `random_context` 沿用同一求解器，分别使用初始状态和随机状态。`argmax` 直接选择预测最高的一行，可能越线。`interpolation` 仅属于 Nash 对照。旧版候选筛选已退出主流程。
+
+## 5. 从哪看数据
+
+运行方法见 [README](../README.md)。主线输出为 `outputs_online_lp/leduc/dace/<seed>/`。配置与种群指纹不一致时拒绝续跑。每个响应后都有检查点，中断后重跑原命令即可。文件读写和校验集中在 [checkpoints.py](../dace/checkpoints.py)，通用配置、锁、随机种子和哈希集中在 [experiment.py](../dace/experiment.py)，扑克采样和完整博弈核算集中在 [poker.py](../dace/poker.py)。
 
 | 想核对的事情 | 对应数据 |
 |---|---|
@@ -67,8 +110,22 @@ $$
 | 训练是否真正按 LP 抽取 | `opponents`、`w` 与 `stats.opponent_counts`。`target_only` 同样记录 LP 诊断，但训练只用目标 |
 | 新 Actor 对种群有多大价值 | `F_before`、`F_after`、`C`、`delta`、`dual_gap`。固定风险列后比较 |
 | 新反制究竟针对谁 | `risk_actor` 和 `risk_b` 事件的 `challenged` |
-| 哪些混合可以上场 | `population_state.json` 的 `screening.options` 和 `screening.candidates`。编号 0 是基准，`option=null` 表示未通过 |
-| 复核是否发现违规 | `exact_audit.json` 的 `differences` 和 `violations`，只读已冻结的选项 |
+| 各手用了什么分布 | `match_returns.parquet` 的 `mode=lp`、`episode`、`mixture`、`actor`、`lp_attempted`、`lp_solved`、`lp_error` |
+| 求解质量 | 每手的 `lp_min_slack`、`lp_dual_gap` 与 `summary.csv` 的求解次数、平均正权重策略数 |
+| 事后完整博弈复核 | `online_risk.csv` 按部署方式、预算、场长统计手数、最大风险和越线手数 |
+
+**安全结论分三层读。** 第一层是 LP 对冻结矩阵的可行性。正式配置按采样估计收益，风险库也有限。因此第二层用扑克完整博弈树独立复核实际分布，包括首手。令 $W(x)=\min_b u(x,b)$，对每手分别计算
+
+- 可利用度增幅 $W(\bar p_0)-W(x)$，两边可以面对不同的最坏对手。全场最大值和超预算手数对应 `max_increase`、`violations`。
+- 逐对手最大退化 $\max_b[u(\bar p_0,b)-u(x,b)]$，两边面对同一对手。对应 `max_loss`、`loss_violations`。代入对 $x$ 的最佳反制即可看出，此值至少等于前一项。
+
+复核读取已落盘的出场概率，不回写名单或改变决策。第三层用 `audit.csv` 记录学习型对手对整场自适应过程的攻击表现。单手完整博弈复核不能证明多手历史策略的安全性，学习型对手也可能漏掉更强反制。
+
+## 6. 这次小预算验证说明了什么
+
+[小预算配置](../configs/leduc_dace_smoke.yaml) 只用种子 11、1 轮热启动和 3 个扩张块。主模式的 $M$ 有 5 行 8 列。7 个测试对手各打 2 场，每场 4 手，共 56 手。14 手开场使用基准，42 次 LP 求解均成功，最小松弛量为 0，最大绝对对偶间隙约为 $1.39\times10^{-17}$。单手完整博弈复核中，最大可利用度增幅为 0.001241，最大逐对手退化为 0.003400，两项均无手次超过 0.025。
+
+**逐手求解不保证解会变化。** 这次 42 次解均约为 $(0.83970,0.16030,0,0,0)$。首手基准约为 $(0.26984,0.73016,0,0,0)$。执行上面的示例，第二到第四手的预测目标值分别约为 0.07430、0.06558、0.07610，同一个顶点仍然最优。没有观察到历史引起的出场分布变化。3 个离线扩张块的乘子也都为零。此次结果只能验证程序流程，不能证明 GRU 带来额外收益或对偶加权优于只练目标。
 
 若要比较 LP 和只练目标，可执行以下命令。两个方法共享热启动、目标顺序和预算，后续反制随各自种群改变，衡量完整扩张流程的差异。旧的动态乘子实验不能充当这个 LP 对照。
 
@@ -76,4 +133,4 @@ $$
 .\.venv-dace\Scripts\python.exe -m scripts.run_all --config configs/leduc_dace.yaml --methods dace target_only
 ~~~
 
-方法背景可参考 [Lanctot 等的策略空间响应方法](https://arxiv.org/abs/1711.00832)。乘子的符号和返回字段见 [SciPy HiGHS 文档](https://docs.scipy.org/doc/scipy/reference/optimize.linprog-highs.html)。这里的逐列基准、两次反制及审核是本项目的实现选择。
+方法背景可参考 [Lanctot 等的策略空间响应方法](https://arxiv.org/abs/1711.00832)。乘子的符号和返回字段见 [SciPy HiGHS 文档](https://docs.scipy.org/doc/scipy/reference/optimize.linprog-highs.html)。这里的逐列基准、两次反制及逐手复核是本项目的实现选择。

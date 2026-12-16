@@ -16,15 +16,13 @@ import torch
 import yaml
 
 
-METHODS = ('dace', 'nash', 'uniform', 'psd', 'random_task', 'target_only', 'selfplay', 'nash_standard')
-
-
-def deployment_modes(method):
-    return {
-        'dace': ['lp', 'nash', 'argmax', 'no_history', 'random_context'],
-        'nash': ['nash', 'exp3', 'interpolation', 'lp'],
-        'uniform': ['uniform'], 'selfplay': ['selfplay'], 'nash_standard': ['nash'],
-    }.get(method, ['lp'])
+DEPLOYMENT_MODES = {
+    'dace': ('lp', 'nash', 'argmax', 'no_history', 'random_context'),
+    'nash': ('nash', 'exp3', 'interpolation', 'lp'),
+    'uniform': ('uniform',), 'selfplay': ('selfplay',), 'nash_standard': ('nash',),
+    'random_task': ('lp',), 'target_only': ('lp',), 'psd': ('lp',),
+}
+METHODS = tuple(DEPLOYMENT_MODES)
 
 
 def file_hash(path):
@@ -95,6 +93,8 @@ def locked_config(run, cfg):
 
 
 def initialize(cfg, method, seed):
+    if "screening" in cfg:
+        raise ValueError("Frozen-option configurations belong to c23c031. Use the online LP configuration and a fresh output root.")
     from dace.engine import Game
     if method not in METHODS:
         raise ValueError(f'Unknown population method {method}')
@@ -143,6 +143,8 @@ def require_final(run, cfg):
     """Training checkpoints are committed atomically; downstream products need the last one."""
     files = sorted((Path(run) / 'checkpoints').glob('*.json'))
     last = json.loads(files[-1].read_text()) if files else {}
+    if "screening" in last or "screening" in cfg:
+        raise ValueError("Frozen-option results belong to c23c031. Refusing to mix deployment protocols.")
     blocks, warm = cfg['expansion_blocks'], cfg['warmstart_br_rounds']
     if cfg['method'] == 'selfplay':
         expected = (0, 'selfplay')

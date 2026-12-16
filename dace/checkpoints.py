@@ -11,6 +11,7 @@ from tempfile import NamedTemporaryFile
 import numpy as np
 
 from dace.engine import load_policy, save_policy
+from dace.lp import relative_floor
 from dace.experiment import file_hash, json_file, write_text
 
 
@@ -35,9 +36,10 @@ def latest(run):
     return read(checkpoints[-1]) if checkpoints else None
 
 
-def groups(run, snap):
+def load_actors(run, snap, names):
     assets = {}
-    for key, record in snap["registry"].items():
+    for key in names:
+        record = snap["registry"][key]
         path = run / record["path"]
         if file_hash(path) != record["sha256"]:
             raise ValueError(f"policy checksum differs for {path}")
@@ -45,7 +47,28 @@ def groups(run, snap):
         if policy.policy_id != key:
             raise ValueError(f"policy identity differs for {path}")
         assets[key] = policy
-    return tuple([assets[i] for i in snap[name]] for name in ("P", "Q", "T"))
+    return [assets[i] for i in names]
+
+
+def groups(run, snap):
+    return tuple(load_actors(run, snap, snap[key]) for key in ("P", "Q", "T"))
+
+
+def deployment_inputs(run, snap):
+    """Read the frozen own actors and matrix only. No opponent checkpoints or target table."""
+    actors = load_actors(run, snap, snap['P'])
+    with np.load(run / snap['matrices'], allow_pickle=False) as data:
+        for side in ('P', 'Q'):
+            hashes = [snap['registry'][i]['sha256'] for i in snap[side]]
+            if (data[side + '_ids'].tolist() != snap[side]
+                    or data[side + '_hashes'].tolist() != hashes):
+                raise ValueError("Deployment matrix does not match the ordered population")
+        M = data['M']
+    if M.shape != (len(actors), len(snap['Q'])):
+        raise ValueError("Invalid deployment matrix dimensions")
+    if not np.allclose(relative_floor(M, snap['anchor'], 0.), snap['baseline'], atol=1e-10, rtol=0):
+        raise ValueError("Deployment matrix disagrees with the frozen baseline")
+    return actors, M
 
 
 def load_population(run, version=None):

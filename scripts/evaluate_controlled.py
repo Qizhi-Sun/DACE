@@ -13,7 +13,8 @@ import torch
 from dace.context import load_context
 from dace.controlled import opponent_suite, SWITCH_EPISODE, switch_effects
 from dace.engine import Game
-from dace.evaluation import as_csv, eval_matches, factory
+from dace.evaluation import as_csv, eval_matches
+from dace.deployment import agent_factory
 from dace.experiment import file_hash, config, json_file, lock, require_final, write_text
 from dace.checkpoints import load_population
 from scripts.report_style import REPORT_STYLE
@@ -120,7 +121,7 @@ def run_controlled(run, *, matches=None, horizons=None, epsilon=None, device=Non
         for horizon in horizons:
             for mode in modes:
                 budget = 0. if mode in ('nash', 'selfplay', 'uniform') else epsilon
-                make = factory(P, M, state, model, mode, budget)
+                make = agent_factory(P, M, state, model, mode, budget, method=cfg['method'])
                 for case in cases:
                     part = output / f'part_{mode}_{horizon}_{case.identity}.parquet'
                     parts.append(part)

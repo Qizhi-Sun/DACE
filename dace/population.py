@@ -109,12 +109,6 @@ class _Population:
                     oracle_events=events, frontiers=[
                         _frontier_link(sol, self.T[t // len(grid)].policy_id, grid[t % len(grid)], baseline)
                         for t, sol in enumerate(solutions)])
-        if (self.cfg.get("screening") and stage == "risk_b"
-                and block + 1 == self.cfg["expansion_blocks"]):
-            from dace.offline_candidates import screen_options
-            snap["screening"] = screen_options(
-                self.sampler, self.P, self.Q, anchor, solutions, snap["T"],
-                grid[0], self.cfg["screening"], self.seed)
         json_file(self.run / "checkpoints" / store.version_path(version, "json"), snap)
         self.snap = snap
         # JSON checkpoints are the source of truth. Publish cumulative tables once per block.
@@ -315,11 +309,6 @@ def _validate(cfg, method, targets):
         raise ValueError("risk_grid must contain finite, nonnegative budgets")
     if cfg.get("cycle_targets") and len(grid) != 1:
         raise ValueError("Cyclic targets require exactly one risk budget")
-    if hp := cfg.get("screening"):
-        if (len(grid) != 1 or cfg["exact_payoffs"] or cfg["game"] not in ("kuhn_poker", "leduc_poker")
-                or cfg["expansion_blocks"] < 1 or min(hp["calibration_hands"], hp["audit_hands"]) < 2
-                or not 0 < hp["min_share"] <= 1 or not np.isfinite(hp["margin_se"]) or hp["margin_se"] < 0):
-            raise ValueError("Screening requires sampled poker, one budget and valid audit parameters")
     if min(cfg["expansion_blocks"], cfg["warmstart_br_rounds"]) < 0 or cfg["br_steps"] <= 0:
         raise ValueError("invalid oracle training budget")
 

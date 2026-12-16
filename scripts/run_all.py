@@ -1,10 +1,8 @@
 import argparse
 from pathlib import Path
 
-from dace.experiment import config, deployment_modes
-from scripts.train_population import train as population
-from scripts.train_context import train as context
-from scripts.evaluate import run_suite
+from dace.experiment import config
+from dace.pipeline import run_experiment
 from scripts.plot import plot
 from scripts.report import generate
 
@@ -12,13 +10,7 @@ from scripts.report import generate
 def run_grid(cfg,seeds,methods):
     for seed in seeds or cfg['seeds']:
         for method in methods or cfg['methods']:
-            print(f'{cfg["label"]} {method} seed={seed}: population',flush=True)
-            run = population(cfg,method,seed)
-            if any(m in ('lp','interpolation','argmax','random_context','no_history') for m in deployment_modes(method)):
-                print(f'{method}: context',flush=True)
-                context(run)
-            print(f'{method}: evaluation',flush=True)
-            run_suite(run)
+            run_experiment(cfg, method, seed)
     plot(Path(cfg['output_root']),cfg['label'])
 
 

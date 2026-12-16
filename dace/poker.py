@@ -159,18 +159,40 @@ class PokerSampler:
 
 
 class ActorPolicy(policy.Policy):
-    def __init__(self, game, actor):
-        super().__init__(game.game, [0])
+    def __init__(self, game, actor, role=0):
+        super().__init__(game.game, [role])
+        self.role = role
         self.game_info = game
         self.actor = actor
         self.cached = {}
 
     def action_probabilities(self, state, player_id=None):
-        key = state.information_state_string(0)
+        key = state.information_state_string(self.role)
         if key not in self.cached:
-            probs = self.actor.probs(*self.game_info.inputs(state, 0))
-            self.cached[key] = {action: float(probs[action]) for action in state.legal_actions(0)}
+            probs = self.actor.probs(*self.game_info.inputs(state, self.role))
+            self.cached[key] = {action: float(probs[action]) for action in state.legal_actions(self.role)}
         return self.cached[key]
+
+
+def static_poker(game, P, Q, M):
+    """Evaluate the restricted Nash profile in the full game, separately from online play."""
+    from open_spiel.python.algorithms import exploitability, expected_game_score
+
+    from dace.engine import payoff
+    from dace.lp import nash
+
+    x, y, _ = nash(M)
+    players = [[ActorPolicy(game, actor, role) for actor in pool] for role, pool in enumerate((P, Q))]
+    joint = policy_aggregator.PolicyAggregator(game.game).aggregate([0, 1], players, [x, y])
+    exact = expected_game_score.policy_value(game.game.new_initial_state(), [joint, joint])[0] / game.scale
+    mixed = sum(x[i] * y[j] * payoff(game, P[i], Q[j], 0, 1, exact=True)[0]
+                for i in np.flatnonzero(x) for j in np.flatnonzero(y))
+    if not np.isclose(exact, mixed, atol=1e-6):
+        raise ArithmeticError('Aggregated policy differs from episode-level mixture')
+    result = exploitability.nash_conv(game.game, joint, return_only_nash_conv=False)
+    b_improvement = float(result.player_improvements[1] / game.scale)
+    return dict(exact_profile_return=exact, nash_conv=float(result.nash_conv / game.scale),
+                worst_response_return=exact - b_improvement, b_deviation_gain=b_improvement)
 
 
 def audited_worst(game, wrapped, weights):
@@ -220,3 +242,65 @@ def sequence_payoffs(game, own, rivals, matrix):
     if not np.allclose(G.T @ Q, matrix, atol=1e-7, rtol=0):
         raise ArithmeticError('Sequence-form payoffs disagree with frozen pool')
     return G, flow[1]
+
+
+class ExactResponse:
+    """Batch single-hand best responses to mixtures of frozen player-zero policies."""
+
+    def __init__(self, game, actors):
+        from scipy.sparse import csr_matrix
+        _, ids, actions, parents, payoffs, _ = sequence_form_utils.construct_vars(game.game)
+        flow = sequence_form_utils.construct_constraint_vars(parents, ids, actions)
+        own = actor_sequences(game, 0, actors, ids[0], actions[0], parents[0], flow[0])
+        self.payoffs = (csr_matrix(payoffs[0]).T @ own) / game.scale
+        # Each information set has one previous sequence under perfect recall.
+        # Child sequences are valued before their parents, including shared parents.
+        links = defaultdict(list)
+        for info, children in actions[1].items():
+            indices = [ids[1][c] for c in children]
+            if indices != [0]:
+                links[ids[1][parents[1][info]]].append(indices)
+        layers = defaultdict(list)
+        pending = [(0, 0)]
+        while pending:
+            parent, depth = pending.pop()
+            for children in links[parent]:
+                layers[depth, len(children)].append((parent, children))
+                pending.extend((child, depth + 1) for child in children)
+        self.groups = []
+        for key in sorted(layers, reverse=True):
+            parents, children = zip(*layers[key])
+            self.groups.append((np.array(parents), np.array(children)))
+
+    def minimum(self, mixtures):
+        # This is also linear in the input before minimization, so signed differences
+        # give the worst loss to a single common opponent.
+        values = self.payoffs @ np.asarray(mixtures).T
+        for parents, children in self.groups:
+            np.add.at(values, parents, values[children].min(axis=1))
+        return values[0]
+
+
+def audit_mixtures(game, actors, anchor, batches):
+    """Read settled hands in bounded batches. Exact values never enter decision making."""
+    from dace.lp import padded_anchor
+    base = padded_anchor(anchor, len(actors))
+    solver = ExactResponse(game, actors)
+    w0 = float(solver.minimum(base))
+    rows = {}
+    for batch in batches:
+        frame = batch.to_pandas()
+        for (mode, eps, horizon), group in frame.groupby(['mode', 'epsilon', 'horizon']):
+            x, counts = np.unique(np.stack(group.mixture), axis=0, return_counts=True)
+            risk = w0 - solver.minimum(x)
+            loss = -solver.minimum(x - base)
+            key = mode, eps, horizon
+            row = rows.setdefault(key, dict(mode=mode, epsilon=eps, horizon=horizon, hands=0,
+                                  baseline_worst=w0, max_increase=-np.inf, max_loss=-np.inf,
+                                  violations=0, loss_violations=0))
+            row['hands'] += len(group)
+            row['max_increase'] = max(row['max_increase'], risk.max())
+            row['max_loss'] = max(row['max_loss'], loss.max())
+            row['violations'] += int(counts[risk > eps + 1e-8].sum())
+            row['loss_violations'] += int(counts[loss > eps + 1e-8].sum())
+    return list(rows.values())

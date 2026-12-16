@@ -14,8 +14,9 @@ import pandas as pd
 import pyarrow.parquet as pq
 from scipy.stats import t
 
-from dace.evaluation import as_csv, combinations, intervals
-from dace.experiment import config, deployment_modes, lock, require_final, write_text
+from dace.evaluation import as_csv, intervals
+from dace.deployment import combinations, needs_context
+from dace.experiment import config, lock, require_final, write_text
 from scripts.report_style import REPORT_STYLE
 
 
@@ -42,11 +43,6 @@ def expected_runs(cfg, seeds, methods):
             yield path, resolved
 
 
-def needs_context(method):
-    return bool({'lp', 'argmax', 'interpolation', 'no_history', 'random_context'}
-                .intersection(deployment_modes(method)))
-
-
 def missing_results(grid):
     """The evaluation only publishes audit.csv after all configured audits finish."""
     for path, cfg in grid:
@@ -56,8 +52,8 @@ def missing_results(grid):
             yield path, '种群检查点'
             continue
         names = ARTIFACTS
-        if cfg.get('screening') and cfg['method'] in ('dace', 'random_task', 'target_only'):
-            names += ('exact_audit.json',)
+        if cfg['game'] in ('kuhn_poker', 'leduc_poker'):
+            names += ('online_risk.csv',)
         if needs_context(cfg['method']):
             names += ('context.pt', 'context_metrics.json')
         missing = [name for name in names if not (path / name).is_file()]
@@ -76,9 +72,11 @@ def load_runs(grid):
         expected = set(combinations(cfg))
         bank = pd.DataFrame(json.loads((path / 'test_split.json').read_text()))
         families = bank.set_index('identity')['family']
+        if cfg['game'] in ('kuhn_poker', 'leduc_poker'):
+            tables.setdefault('online_risk', [])
         for name, parts in tables.items():
             frame = pd.read_csv(path / f'{name}.csv').assign(method=method, seed=seed)
-            if name in ('summary', 'adaptation_curve', 'audit'):
+            if name in ('summary', 'adaptation_curve', 'audit', 'online_risk'):
                 actual = set(frame[['mode', 'epsilon', 'horizon']].itertuples(index=False, name=None))
                 if actual != expected:
                     raise ValueError(f'{path}/{name}.csv has an incomplete experiment grid')
@@ -92,6 +90,10 @@ def load_runs(grid):
                 if len(frame) != count:
                     raise ValueError(f'{path}/{name}.csv has missing test opponent records')
                 frame['family'] = frame.opponent.map(families)
+            if name == 'online_risk':
+                if (len(frame) != len(expected)
+                        or not frame.hands.eq(frame.horizon * cfg['test_matches'] * len(families)).all()):
+                    raise ValueError(f'{path}/online_risk.csv has an incomplete audit')
             if name == 'audit':
                 sizes = frame.groupby(['mode', 'epsilon', 'horizon'])
                 if (not sizes.size().eq(cfg['audit_seeds']).all()
@@ -281,7 +283,7 @@ def markdown_game(cfg, tables, records, folder, base):
     representative = at_point(summary, h, eps)
     dace = representative[representative.method.eq('dace') & representative['mode'].eq('lp')]
     headlines = []
-    nash_label = '热启动固定 Nash' if cfg.get('screening') else '最终种群固定 Nash'
+    nash_label = '热启动固定 Nash'
     for reference, method, mode in [(nash_label, 'dace', 'nash'),
                                     ('同种群无历史 LP', 'dace', 'no_history'),
                                     ('Nash-PSRO＋相同在线 LP', 'nash', 'lp'),
@@ -369,21 +371,37 @@ def markdown_game(cfg, tables, records, folder, base):
     board += ['### 机制消融与成本', '',
               '下表的前沿增量来自训练日志。每个增量固定扩展前的风险库、目标与阈值。'
               '目标响应增量按新增行前后同一组任务的 LP 最优值计算。', '']
-    if cfg.get('screening'):
-        board += ['目标响应训练使用扩张前 LP 的最优乘子。部署阶段只允许 GRU 在审核通过的 LP 混合中选择，'
-                  '无约束 argmax 仅作对照。完整博弈复核在冻结后执行，不影响名单。', '']
-        rows = []
-        for r in records:
-            if r['method'] not in ('dace', 'random_task', 'target_only'):
-                continue
-            snapshot = json.loads((r['path']/'population_state.json').read_text())
-            exact = json.loads((r['path']/'exact_audit.json').read_text())
-            tasks = [e for e in r['events'] if e['stage'] == 'adaptive_a']
-            active = sum(e['mu_l1'] > 1e-9 for e in tasks)
-            rows.append((NAMES[r['method']], r['seed'], f'{active}/{len(tasks)}',
-                         len(snapshot['screening']['options']), exact['violations'],
-                         f"{exact['max_increase']:.5f}"))
-        board += table(['方法', '种子', '非零乘子块', '含基准的选项数', '可利用度超限数', '最大增幅'], rows)
+    board += ['### 在线元策略复核', '',
+              '首手采用冻结基准。主方法从第二手开始逐手用历史预测收益求解 LP。'
+              '失败时使用基准并记录原因。松弛量为各列收益减对应底线的最小值，仅约束冻结风险库。', '']
+    rows = []
+    for r in records:
+        runs = summary[(summary.method == r['method']) & (summary.seed == r['seed']) &
+                       (summary['mode'] == 'lp')]
+        if runs.empty:
+            continue
+        tasks = [e for e in r['events'] if e['stage'] == 'adaptive_a' and e.get('mu') is not None]
+        active = sum(e['mu_l1'] > 1e-9 for e in tasks)
+        attempts, solved = int(runs.lp_attempts.sum()), int(runs.lp_solved.sum())
+        rows.append((NAMES[r['method']], r['seed'], f'{active}/{len(tasks)}' if tasks else '—',
+                     attempts, attempts - solved, f'{runs.min_slack.min():.2e}',
+                     f'{runs.max_abs_dual_gap.max():.2e}', f'{runs.mean_support.mean():.2f}'))
+    if rows:
+        board += table(['方法', '种子', '离线非零乘子块', '在线求解次数', '回退次数', '最小松弛量',
+                        '最大绝对对偶间隙', '平均正权重策略数'], rows)
+    if 'online_risk' in tables:
+        risk = tables['online_risk']
+        deployed = risk[risk['mode'] == 'lp']
+        if not deployed.empty:
+            board += ['### 实际出场混合的完整博弈复核', '',
+                      '每场包含首手。对局全部结束后，逐手独立计算基准与实际混合各自最坏收益之差，以及固定同一对手时最大的收益退化。'
+                      '两列最大值分别在全部手中取最大值。越线按手计数，阈值为该行预算。'
+                      '这里只检查单手分布，结果不参与决策。', '']
+            board += table(['方法', '种子', '预算', '场长', '手数', '最大可利用度增幅', '增幅越线手数',
+                            '最大逐对手退化', '退化越线手数'], [
+                (NAMES[r.method], r.seed, r.epsilon, r.horizon, r.hands, f'{r.max_increase:.6f}',
+                 r.violations, f'{r.max_loss:.6f}', r.loss_violations)
+                for r in deployed.itertuples()])
     gains = gain_summary(records)
     if gains:
         board += table(['种群', '分支', '正贡献次数', '每次平均前沿增量'], gains)
@@ -433,7 +451,7 @@ def generate(configs, seeds=None, methods=None, wait=False, poll=60):
                  '表格格式为均值 [95% 区间]（有效种子数）。先在每个训练种子内聚合对手，'
                  '再对种子均值计算双侧 t 区间。仅有一个种子的结果省略跨训练种子区间。'
                  '破折号表示相应指标没有可用样本。种子配对差按相同 seed 对齐后统计。', '']
-        if root.name == 'outputs_smoke':
+        if root.name.endswith('_smoke'):
             board[2:2] = ['**小预算预览。** 这些测量用于验证报告与实验流程。', '']
         for cfg, (tables, records) in zip(configs, datasets):
             folder = root / cfg['label'] / ('report_figures_subset' if subset else 'report_figures')

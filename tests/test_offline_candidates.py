@@ -8,9 +8,9 @@ import yaml
 
 from dace.context import _ensemble
 from dace.engine import Game, play, rule_policy, save_policy, uniform_policy
-from dace.offline_candidates import CandidateAgent, load_candidate_agent
+from experiments.candidates import CandidateAgent, load_candidate_agent
 from dace.experiment import file_hash
-from scripts.train_candidates import fit_candidates
+from experiments.candidates import fit_candidates
 from dace.poker import ActorPolicy, audited_worst, sequence_payoffs
 
 

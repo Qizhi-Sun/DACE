@@ -1,5 +1,4 @@
 """Comparable frontiers, independent match evaluation and seed-level statistics."""
-from copy import copy
 import json
 import os
 from pathlib import Path
@@ -8,7 +7,8 @@ import numpy as np
 import pandas as pd
 from scipy.stats import t
 
-from dace.experiment import deployment_modes, json_file, stream, require_final
+from dace.experiment import json_file, stream, require_final
+from dace.deployment import agent_factory, combinations, needs_context
 from dace.lp import InfeasibleFrontier, frontier, nash, relative_floor
 
 
@@ -44,6 +44,14 @@ def summarize(frame):
     for n in (1,4,8):
         post = frame[frame.since_switch.between(0,n-1)]
         result[f'post_switch_{n}'] = post.groupby(group).reward.mean()
+    if 'lp_attempted' in frame:
+        grouped = frame.groupby(group)
+        result['lp_attempts'] = grouped.lp_attempted.sum()
+        result['lp_solved'] = grouped.lp_solved.sum()
+        result['min_slack'] = grouped.lp_min_slack.min()
+        result['max_abs_dual_gap'] = frame.assign(gap=frame.lp_dual_gap.abs()).groupby(group).gap.max()
+        result['mean_support'] = frame.assign(support=frame.mixture.map(
+            lambda x: np.count_nonzero(np.asarray(x) > 1e-8))).groupby(group).support.mean()
     if 'independent_worst' in frame:
         result['independent_worst'] = frame.groupby(group).independent_worst.mean()
     return result.reset_index()
@@ -60,39 +68,6 @@ def as_csv(frame,path):
     tmp = path.with_suffix('.partial')
     frame.to_csv(tmp,index=False)
     os.replace(tmp,path)
-
-
-def static_poker(game,P,Q,M):
-    from open_spiel.python.algorithms import policy_aggregator, exploitability, expected_game_score
-    from open_spiel.python import policy as osp
-    class Wrapped(osp.Policy):
-        def __init__(self, p, role):
-            super().__init__(game.game,[role])
-            self.p = p
-            self.cache = {}
-
-        def action_probabilities(self,state,player_id=None):
-            role = state.current_player() if player_id is None else player_id
-            key = state.information_state_string(role)
-            if key not in self.cache:
-                obs,mask = game.inputs(state,role)
-                probs = self.p.probs(obs,mask)
-                self.cache[key] = {a:float(probs[a]) for a in state.legal_actions(role)}
-            return self.cache[key]
-
-    x,y,_ = nash(M)
-    players = [[Wrapped(p,role) for p in pool] for role,pool in enumerate([P,Q])]
-    joint = policy_aggregator.PolicyAggregator(game.game).aggregate([0,1],players,[x,y])
-    exact = expected_game_score.policy_value(game.game.new_initial_state(), [joint,joint])[0]/game.scale
-    from dace.engine import payoff
-    mixed = sum(x[i]*y[j]*payoff(game,P[i],Q[j],0,1,exact=True)[0]
-                for i in np.flatnonzero(x) for j in np.flatnonzero(y))
-    if not np.isclose(exact,mixed,atol=1e-6):
-        raise ArithmeticError('Aggregated policy differs from episode-level mixture')
-    result = exploitability.nash_conv(game.game,joint,return_only_nash_conv=False)
-    b_improvement = float(result.player_improvements[1]/game.scale)
-    return dict(exact_profile_return=exact,nash_conv=float(result.nash_conv/game.scale),
-                worst_response_return=exact-b_improvement,b_deviation_gain=b_improvement)
 
 
 class PayoffCache:
@@ -144,7 +119,8 @@ def frontiers(game,run,cfg,cache,risks,targets,holdout):
                     grid_average=observed.oracle_return.mean() if feasible else np.nan,
                     marginal_contribution=observed.gain.mean() if observed.gain.notna().all() else np.nan)
         if game.name in ('kuhn_poker','leduc_poker'):
-            stat.update(static_poker(game,P,Q,M))
+            from dace.poker import static_poker
+            stat.update(static_poker(game, P, Q, M))
             stat['unilateral_exploitability'] = max(0.,ref-stat['worst_response_return'])
         else:
             from dace.static_audit import static_sampled
@@ -153,44 +129,6 @@ def frontiers(game,run,cfg,cache,risks,targets,holdout):
         cache.save()
     as_csv(pd.DataFrame(rows),run/'frontier.csv')
     as_csv(pd.DataFrame(stats),run/'static.csv')
-
-
-def combinations(cfg):
-    for mode in deployment_modes(cfg['method']):
-        for eps in cfg['risk_grid'] if mode in ('lp','interpolation','no_history','random_context') else [0.]:
-            for horizon in cfg['match_horizon']:
-                yield mode,eps,horizon
-
-
-def factory(P, M, snapshot, model, mode, eps):
-    from dace.context import OnlineAgent
-    options = None
-    if 'screening' in snapshot and mode in ('lp', 'no_history', 'random_context'):
-        if eps != snapshot['screening']['sigma']:
-            raise ValueError('Frozen options were audited at another risk budget')
-        options = snapshot['screening']['options']
-    baseline = snapshot['anchor'] if mode != 'nash' or 'screening' in snapshot else snapshot['x_ne']
-    initial = OnlineAgent(P, M, baseline, eps, model, mode, np.random.default_rng(0),
-                          options=options)
-    def make(seed):
-        agent = copy(initial)
-        agent.rng = np.random.default_rng(seed)
-        agent.reset()
-        return agent
-    return make
-
-
-def audit_frozen_options(game, actors, snapshot, run):
-    """Evaluate single-hand risk after freezing. Never modify the screened library."""
-    from dace.poker import ActorPolicy, audited_worst
-    screening = snapshot['screening']
-    options = np.asarray(screening['options'])
-    wrapped = [ActorPolicy(game, a) for a in actors]
-    worst = np.array([audited_worst(game, wrapped, x) for x in options])
-    increase = worst[0] - worst
-    json_file(run/'exact_audit.json', dict(worst=worst.tolist(), differences=increase.tolist(),
-              max_increase=float(increase.max()), sigma=screening['sigma'],
-              violations=int((increase > screening['sigma'] + 1e-8).sum())))
 
 
 def eval_matches(game,P,opponents,lookup,risk,test_risk,ref,cfg,mode,eps,horizon,make,match_seed_key=None):
@@ -223,7 +161,12 @@ def eval_matches(game,P,opponents,lookup,risk,test_risk,ref,cfg,mode,eps,horizon
                         oracle_values[key] = frontier(risk,c,ref-eps)[1]
                     except InfeasibleFrontier:
                         oracle_values[key] = np.nan
-                rows.append(dict(method=cfg['method'],seed=cfg['seed'],mode=mode,epsilon=float(eps),horizon=horizon,
+                lp = agent.last_lp or {}
+                rows.append(dict(lp_attempted=agent.last_lp is not None, lp_solved='value' in lp,
+                                 lp_error=lp.get('error', ''), lp_value=lp.get('value', np.nan),
+                                 lp_dual_gap=lp.get('dual_gap', np.nan),
+                                 lp_min_slack=lp.get('min_slack', np.nan),
+                                 method=cfg['method'],seed=cfg['seed'],mode=mode,epsilon=float(eps),horizon=horizon,
                                  opponent=opponent.identity,family=opponent.family,match=index,episode=episode,
                                  actor=P[i].policy_id,mixture=x.tolist(),reward=reward,raw_reward=reward*game.scale,
                                  since_switch=episode-change if change is not None else -1,
@@ -264,8 +207,6 @@ def evaluate(game,cfg,run,suite):
     from dace.audit import audit
     final = require_final(run,cfg)
     P,Q,_,M,_,ref = load_population(run,final['version'])
-    if 'screening' in final and not (run/'exact_audit.json').exists():
-        audit_frozen_options(game, P, final, run)
     seed = cfg['seed']
     opponents,targets = build_bank(game,cfg,seed,'test')
     split_file = run/'context_split.json'
@@ -280,9 +221,7 @@ def evaluate(game,cfg,run,suite):
         frontiers(game,run,cfg,cache,risks,targets,holdout)
     if suite == 'frontier':
         return
-    needs_model = any(m in {'lp','interpolation','argmax','no_history','random_context'}
-                      for m in deployment_modes(cfg['method']))
-    model = load_context(game,P,cfg,run) if needs_model else None
+    model = load_context(game,P,cfg,run) if needs_context(cfg['method']) else None
     if suite in ('all','adaptation') and not (run/'summary.csv').exists():
         risk,test_risk,target = [cache.matrix(P,pool) for pool in (risks,holdout,targets)]
         baseline = relative_floor(risk, final['anchor'], 0.)
@@ -294,7 +233,7 @@ def evaluate(game,cfg,run,suite):
         parts.mkdir(exist_ok=True)
         paths = []
         for mode,eps,horizon in combinations(cfg):
-            make = factory(P,M,final,model,mode,eps)
+            make = agent_factory(P, M, final, model, mode, eps, method=cfg['method'])
             tag = f'{mode}-{eps:g}-{horizon}'
             path = parts/(tag+'.parquet')
             paths.append(path)
@@ -325,11 +264,19 @@ def evaluate(game,cfg,run,suite):
         for path in paths:
             for owned in [path,path.with_suffix('.curve.csv'),path.with_suffix('.summary.csv')]:
                 owned.unlink(missing_ok=True)
+    if (suite in ('all', 'adaptation') and game.name in ('leduc_poker', 'kuhn_poker')
+            and not (run/'online_risk.csv').exists()):
+        from dace.poker import audit_mixtures
+        with pq.ParquetFile(run/'match_returns.parquet') as file:
+            batches = file.iter_batches(batch_size=512, columns=['mode', 'epsilon', 'horizon', 'mixture'])
+            rows = audit_mixtures(game, P, final['anchor'], batches)
+        as_csv(pd.DataFrame(rows), run/'online_risk.csv')
     if suite in ('all','audit') and not (run/'audit.csv').exists():
         rows = []
         for mode,eps,horizon in combinations(cfg):
-            make = factory(P,M,final,model,mode,eps)
+            make = agent_factory(P, M, final, model, mode, eps, method=cfg['method'])
             tag = f'{mode}-{eps:g}-{horizon}'
             for row in audit(game,P,make,horizon,cfg,seed,run,tag):
-                rows.append(dict(method=cfg['method'],seed=seed,mode=mode,epsilon=eps,horizon=horizon,**row))
-        as_csv(pd.DataFrame(rows),run/'audit.csv')
+                rows.append(dict(method=cfg['method'], seed=seed, mode=mode, epsilon=eps,
+                                 horizon=horizon, **row))
+        as_csv(pd.DataFrame(rows), run/'audit.csv')

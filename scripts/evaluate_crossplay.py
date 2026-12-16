@@ -13,7 +13,8 @@ import torch
 from dace.context import load_context
 from dace.crossplay import SwappedLeducPolicy, play_matches, summarize_matches
 from dace.engine import Game
-from dace.evaluation import as_csv, factory
+from dace.evaluation import as_csv
+from dace.deployment import agent_factory
 from dace.experiment import config, file_hash, json_file, lock, require_final, write_text
 from dace.lp import nash
 from dace.checkpoints import load_population
@@ -139,7 +140,7 @@ def run_crossplay(cfg, seed=11, hands=64, matches=128, epsilon=.025, device="cpu
             spec,_,(actors,_,_,M,_,ref)=loaded[position]
             game=Game(spec["game"],spec["game_params"])
             model=load_context(game,actors,dict(spec,device=device),runs[position])
-            make_agent=factory(actors,M,loaded[position][1],model,"lp",epsilon)
+            make_agent=agent_factory(actors,M,loaded[position][1],model,"lp",epsilon)
             for key,(rivals,probs) in opponents[position].items():
                 part=output/f"{position}_{key}.parquet"
                 parts.append(part)

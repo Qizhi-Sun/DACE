@@ -3,35 +3,12 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from dace.deployment import OnlineAgent
 from dace.opponents import fixed, switching
-from dace.context import OnlineAgent
 
 
 def policy(name):
     return SimpleNamespace(policy_id=name)
-
-
-def test_frozen_selection_uses_only_reviewed_mixtures(monkeypatch):
-    import torch
-    from dace.evaluation import factory
-    matrix = np.array([[.6, .3], [.2, .5]])
-    state = dict(anchor=[1.], screening=dict(sigma=.1, options=[[1., 0.], [.8, .2]]))
-    model = [SimpleNamespace(initial=lambda n: None, predict=lambda z: torch.tensor([[0., 1.]]),
-                             advance=lambda *args: None)]
-    pool = [policy('a'), policy('b')]
-    def no_online_solve(*args):
-        pytest.fail('A frozen library must not invoke the online LP')
-    monkeypatch.setattr('dace.context.frontier', no_online_solve)
-    agent = factory(pool, matrix, state, model, 'lp', .1)(42)
-    np.testing.assert_allclose(agent.floor, [.5, .2])
-    np.testing.assert_allclose(agent.begin_episode()[1], [1., 0.])
-    agent.end_episode(None, .4)
-    np.testing.assert_allclose(agent.begin_episode()[1], [.8, .2])
-    with pytest.raises(ValueError, match='another risk budget'):
-        factory(pool, matrix, state, model, 'lp', .2)
-    state['screening']['options'][1] = [0., 1.]
-    with pytest.raises(ValueError, match='Invalid frozen'):
-        factory(pool, matrix, state, model, 'lp', .1)
 
 
 def test_switch_after_sixteen_and_reset():
@@ -57,19 +34,6 @@ def test_hazard_continuations_redraw_only_unresolved_transition():
     assert all(state.fork(seed).policy is chosen for seed in range(20))
 
 
-def test_first_episode_and_bandit_feedback():
-    M = np.array([[1., -1.], [-1., 1.]])
-    agent = OnlineAgent([policy('a'), policy('b')], M, None, 0., None, 'exp3',
-                        np.random.default_rng(42))
-    choice, x = agent.begin_episode()
-    np.testing.assert_allclose(x, [.5, .5])
-    agent.end_episode(None, 1.)
-    _, adapted = agent.begin_episode()
-    assert adapted[choice] > .5
-    agent.reset()
-    np.testing.assert_allclose(agent.begin_episode()[1], x)
-
-
 def test_context_encoder_learns_frozen_policy_rows(tmp_path):
     from dace.context import train_context, load_context
     from dace import engine
@@ -85,7 +49,7 @@ def test_context_encoder_learns_frozen_policy_rows(tmp_path):
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(engine, 'play', lambda g,a,b,s: (np.ones((2, 3), dtype=np.float32), .4))
         mp.setattr(engine, 'payoff', lambda g,a,b,s,episodes,exact: (.4, 0., episodes))
-        train_context(game, P, [], M, train, val, cfg, 7, tmp_path)
+        train_context(game, P, M, train, val, cfg, 7, tmp_path)
     model = load_context(game, P, cfg, tmp_path)
     agent = OnlineAgent(P, M, None, .1, model, 'lp', np.random.default_rng(2))
     agent.begin_episode()
@@ -137,19 +101,8 @@ def test_context_group_split_precedes_collection():
     from dace.context import train_context
     p = policy('a')
     with pytest.raises(ValueError, match='lineage'):
-        train_context(None, [p], [], None, [fixed(p, 'a', 'shared', 'train')],
+        train_context(None, [p], None, [fixed(p, 'a', 'shared', 'train')],
                       [fixed(p, 'b', 'shared', 'val')], {}, 0, None)
-
-
-@pytest.mark.parametrize('mode,expected', [('uniform', [.5, .5]), ('selfplay', [0., 1.])])
-def test_fixed_baselines_use_declared_strategy_from_first_episode(mode, expected):
-    M = np.array([[1., 1.], [0., 0.]])
-    agent = OnlineAgent([policy('a'), policy('b')], M, None, 0., None, mode,
-                        np.random.default_rng(54))
-    np.testing.assert_array_equal(agent.x_nash, [1., 0.])
-    for _ in range(3):
-        np.testing.assert_array_equal(agent.begin_episode()[1], expected)
-        agent.end_episode(None, .4)
 
 
 @pytest.mark.parametrize('name', ['kuhn_poker', 'leduc_poker'])

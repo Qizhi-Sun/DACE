@@ -1,12 +1,14 @@
 """A bounded real-OpenSpiel regression for CLI locking, resume and artifact handoff."""
 import json
 import os
+import shutil
 from queue import Queue
 from threading import Thread
 from pathlib import Path
 import subprocess
 import sys
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -51,6 +53,13 @@ def test_five_cli_entry_points_and_resume(tmp_path):
     draws = pq.read_table(run/'match_returns.parquet')
     assert draws.num_rows == 5*7*2
     assert set(draws.column('episode').to_pylist()) == {1,2}
+    lp = draws.to_pandas().query("mode == 'lp'")
+    assert lp.lp_attempted.equals(lp.episode.gt(1))
+    assert lp.lp_solved.equals(lp.lp_attempted)
+    assert lp.lp_min_slack.dropna().min() >= -1e-7
+    risk = pd.read_csv(run/'online_risk.csv').set_index('mode')
+    assert risk.loc['lp', 'hands'] == len(lp)
+    assert risk.loc['lp', 'max_loss'] >= risk.loc['lp', 'max_increase'] - 1e-8
     assert pd.read_csv(run/'audit.csv')['selected'].all()
     assert len(json.loads((run/'test_split.json').read_text())) == 7
     files = [run/'match_returns.parquet',run/'audit.csv',run/'context.pt',run/'checkpoints/0004.json']
@@ -114,3 +123,27 @@ def test_five_cli_entry_points_and_resume(tmp_path):
         right = frame[mask & frame.opponent.eq(f'fixed_{start}')].reward.tolist()
         assert left == right
     assert (controlled/'报告.md').exists()
+
+    # Reproduce a deployment in a separate folder with no target payoffs or rival models.
+    from dace.deployment import load_online_agent
+    from dace.engine import Game, play, uniform_policy
+    package = tmp_path / 'deployed'
+    checkpoint = files[-1]
+    state = json.loads(checkpoint.read_text())
+    for rel in ['config_resolved.yaml', 'context.pt', checkpoint.relative_to(run),
+                *(state['registry'][i]['path'] for i in state['P'])]:
+        (package / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(run / rel, package / rel)
+    matrix = state['matrices']
+    (package / matrix).parent.mkdir(parents=True, exist_ok=True)
+    with np.load(run / matrix) as data:
+        keys = ['M', 'P_ids', 'P_hashes', 'Q_ids', 'Q_hashes']
+        np.savez(package / matrix, **{key: data[key] for key in keys})
+    agent = load_online_agent(package, 19)
+    game = Game(cfg['game'], cfg['game_params'])
+    i, x = agent.begin_episode()
+    np.testing.assert_allclose(x[:len(state['anchor'])], state['anchor'])
+    agent.end_episode(*play(game, agent.actors[i], uniform_policy(game, 'opponent'), 23))
+    _, x = agent.begin_episode()
+    assert 'value' in agent.last_lp and not agent.errors
+    assert np.all(x @ agent.M >= agent.floor - 1e-7)

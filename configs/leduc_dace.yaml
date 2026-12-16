@@ -1,5 +1,5 @@
 extends: leduc.yaml
-output_root: outputs_lp
+output_root: outputs_online_lp
 methods: [dace]
 seeds: [11, 22, 33]
 exact_payoffs: false
@@ -8,5 +8,4 @@ expansion_blocks: 51
 risk_grid: [0.025]
 cycle_targets: true
 relative_search: true
-screening: {calibration_hands: 8192, audit_hands: 16384, margin_se: 2.0, min_share: 0.05}
 context: {label_episodes: 4096}

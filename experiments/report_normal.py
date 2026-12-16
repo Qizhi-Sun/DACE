@@ -15,7 +15,7 @@ from scipy.stats import t
 from dace.experiment import write_text
 from dace.evaluation import as_csv
 from scripts.report_style import REPORT_STYLE
-from scripts.warmstart_reference import reference
+from experiments.warmstart_reference import reference
 
 SEEDS = (11, 22, 33)
 MODES = {'baseline': '原版 DACE', '0': '离线审核 · 零增幅', '0.005': '离线审核 · 允许 0.005'}

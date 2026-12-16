@@ -1,15 +1,7 @@
 import argparse
 
-from dace.banks import build_bank
-from dace.experiment import METHODS, config, initialize
-from dace.population import train_population
-
-
-def train(cfg,method,seed):
-    game,run = initialize(cfg,method,seed)
-    _,targets = build_bank(game,cfg,seed,'target')
-    train_population(game,cfg,method,seed,run,targets)
-    return run
+from dace.experiment import METHODS, config
+from dace.pipeline import population as train
 
 
 def main():

@@ -11,7 +11,7 @@ from dace.engine import Game
 from dace.evaluation import as_csv
 from dace.experiment import config, file_hash, require_final
 from dace.lp import nash
-from dace.offline_candidates import load_candidate_agent
+from experiments.candidates import load_candidate_agent
 from dace.checkpoints import load_population
 
 

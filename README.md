@@ -1,6 +1,6 @@
 # DACE 实验
 
-主线是**受限种群 LP 的最优对偶变量指导 PPO 扩张**。每个风险对手单独设底线，基准取四轮热启动结束时冻结的 Nash 混合。先看 [逐对手 LP 设计、训练与复核](docs/DACE_逐对手LP.md)。
+DACE 在两处求解同一个逐对手约束的线性规划（LP）。**离线用最优对偶变量决定新策略练谁，在线用历史预测收益求出全种群的出场分布。** 首手使用热启动后冻结的 Nash 混合 $p_0$，以后每手重新优化，抽取一名 Actor 执行整手。先看 [训练流程、在线决策与复核](docs/DACE_逐对手LP.md)。
 
 ## 当前 Leduc 入口
 
@@ -13,7 +13,19 @@ $py = '.\.venv-dace\Scripts\python.exe'
 & $py -m scripts.run_all --config configs/leduc_dace.yaml
 ~~~
 
-[正式配置](configs/leduc_dace.yaml) 使用 3 个种子、17 个目标、51 个扩张块，每块增加 1 个我方策略和 2 个风险对手。逐对手退化门槛取 0.025，结果保存到 `outputs_lp/`。动态乘子对照的历史代码保存在 Git 快照 `76d419e`，旧输出不能续接到新算法。下文为同一训练引擎的多方法基准接口，预算、扩张顺序和部署方式与上述配置分别设置。
+[正式配置](configs/leduc_dace.yaml) 使用 3 个种子、17 个目标、51 个扩张块，每块增加 1 个我方策略和 2 个风险对手。逐对手退化门槛取 0.025，正式结果保存到 `outputs_online_lp/`，小预算验证写入 `outputs_online_lp_smoke/`。冻结选项版保留在 Git 检查点 `c23c031`。动态乘子对照的历史代码保存在 Git 快照 `76d419e`，旧输出不能续接到新算法。下文为同一训练引擎的多方法基准接口，预算、扩张顺序和部署方式与上述配置分别设置。
+
+## 代码导航
+
+| 关注点 | 入口 |
+|---|---|
+| 一次实验如何串起来 | [pipeline.py](dace/pipeline.py) 的 `run_experiment` 依次组织种群、预测器与评估，命令行入口在 [scripts](scripts/) |
+| 逐对手底线、最优权重和乘子 | [lp.py](dace/lp.py) 的 `relative_floor` 和 `solve_frontier`，训练与部署共用 |
+| 训练时给谁增加权重 | [population.py](dace/population.py) 的 `expand_a`、`_oracle_mixture` 和 `challenge` |
+| 历史如何变成收益预测 | [context.py](dace/context.py) 的样本采集、GRU 及监督训练 |
+| 每手如何选择策略 | [deployment.py](dace/deployment.py) 的 `load_online_agent`、`begin_episode` 和 `end_episode`。标准评测、受控对战与交叉对战共用 `agent_factory` |
+| 检查点、对局记录与完整博弈复核 | [checkpoints.py](dace/checkpoints.py)、[evaluation.py](dace/evaluation.py)、[poker.py](dace/poker.py) |
+| 其他独立对照 | [experiments](experiments/README.md)，单独运行，不参与主线训练和决策 |
 
 ## 多方法基准的安装与运行
 

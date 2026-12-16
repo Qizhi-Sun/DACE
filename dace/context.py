@@ -1,4 +1,4 @@
-"""Offline counterfactual prediction and episode-level online policy reuse."""
+"""History encoder, counterfactual labels and frozen actor return prediction."""
 from collections import defaultdict
 from copy import deepcopy
 from pathlib import Path
@@ -12,7 +12,7 @@ from torch import nn
 from torch.nn.utils.rnn import pad_sequence
 
 from dace.experiment import json_file, stream
-from dace.lp import frontier, nash, padded_anchor, relative_floor
+from dace.lp import nash
 
 
 def _labels(game, actors, state, seed, repeats, cost=None):
@@ -206,14 +206,13 @@ def _evaluate(model, dataset, batch):
     return np.concatenate(preds)
 
 
-def train_context(game, P, Q, M, opponents_train, opponents_val, cfg, seed, run: Path,
-                  behavior_mix=None):
+def train_context(game, P, M, opponents_train, opponents_val, cfg, seed, run: Path):
     for attr in ('identity', 'lineage'):
         overlap = {getattr(o, attr) for o in opponents_train} & {getattr(o, attr) for o in opponents_val}
         if overlap:
             raise ValueError(f'Context splits share {attr}: {overlap}')
     hp = cfg['context']
-    mix = .5 * nash(M)[0] + .5 / len(P) if behavior_mix is None else behavior_mix
+    mix = .5 * nash(M)[0] + .5 / len(P)
     costs = {'train': {}, 'val': {}}
     train = collect(game, P, opponents_train, mix, cfg, stream(seed, 'context', 'train'), costs['train'])
     val = collect(game, P, opponents_val, mix, cfg, stream(seed, 'context', 'val'), costs['val'])
@@ -267,100 +266,3 @@ def load_context(game, P, cfg, run):
     model = _ensemble(game, P, cfg)
     model.load_state_dict(ckpt['state'])
     return model.eval()
-
-
-class OnlineAgent:
-    """One decision per episode. Carries only observations and settled feedback across episodes."""
-    predicted_modes = {'lp', 'argmax', 'no_history', 'random_context', 'interpolation'}
-
-    def __init__(self, P, M, anchor, epsilon, model, mode, rng, *, options=None):
-        if mode not in self.predicted_modes | {'exp3', 'nash', 'uniform', 'selfplay'}:
-            raise ValueError(f'Unknown deployment mode {mode}')
-        if mode in self.predicted_modes and model is None:
-            raise ValueError(f'Mode {mode} requires a trained predictor')
-        self.M = np.asarray(M, dtype=np.float64)
-        self.n = len(P)
-        self.x_nash = nash(self.M)[0] if anchor is None else padded_anchor(anchor, self.n)
-        self.floor = relative_floor(self.M, self.x_nash, epsilon)
-        self.options = None
-        if options is not None:
-            rows = np.asarray(options, dtype=float)
-            if (rows.ndim != 2 or rows.shape[1] != self.n or not len(rows)
-                    or not np.isfinite(rows).all() or rows.min() < 0
-                    or not np.allclose(rows.sum(axis=1), 1., atol=1e-8, rtol=0)
-                    or not np.allclose(rows[0], self.x_nash)
-                    or np.min(rows @ self.M - self.floor) < -1e-7):
-                raise ValueError("Invalid frozen LP options")
-            self.options = rows
-        self.mode = mode
-        self.model = model
-        self.rng = rng
-        self.reset()
-
-    def reset(self):
-        self.steps = 0
-        self.pending = None
-        self.errors = []
-        self.prediction = None
-        self.log_weights = np.zeros(self.n)
-        self.z = [m.initial(1) for m in self.model] if self.mode in self.predicted_modes else []
-
-    def _predicted(self):
-        vectors = []
-        for member, z in zip(self.model, self.z):
-            if self.mode == 'random_context':
-                z = torch.as_tensor(self.rng.standard_normal(tuple(z.shape)),
-                                    device=z.device, dtype=z.dtype)
-            vectors.append(member.predict(z)[0])
-        self.prediction = torch.stack(vectors).mean(dim=0).cpu().numpy()
-        if self.options is not None:
-            return self.options[np.argmax(self.options @ self.prediction)]
-        if self.mode in ('argmax', 'interpolation'):
-            best = np.zeros(self.n)
-            best[self.prediction.argmax()] = 1.
-            if self.mode == 'argmax':
-                return best
-            security = self.x_nash @ self.M
-            drop = security - best @ self.M
-            worse = drop > 0.
-            alpha = 1.
-            if worse.any():
-                alpha = np.clip(((security[worse] - self.floor[worse]) / drop[worse]).min(), 0., 1.)
-            return self.x_nash * (1. - alpha) + best * alpha
-        try:
-            return frontier(self.M, self.prediction, self.floor)[0]
-        except (ValueError, RuntimeError, ArithmeticError) as exc:
-            self.errors.append(dict(episode=self.steps+1, error=str(exc)))
-            return self.x_nash
-
-    @torch.inference_mode()
-    def begin_episode(self):
-        if self.pending is not None:
-            raise RuntimeError('Previous episode has no settled feedback')
-        if self.mode == 'uniform':
-            x = np.full(self.n, 1. / self.n)
-        elif self.mode == 'selfplay':
-            x = np.zeros(self.n)
-            x[-1] = 1.
-        elif self.steps == 0 or self.mode == 'nash':
-            x = self.x_nash.copy()
-        elif self.mode in self.predicted_modes:
-            x = self._predicted()
-        elif self.mode == 'exp3':
-            weights = np.exp(self.log_weights - self.log_weights.max())
-            x = .9 * weights / weights.sum() + .1 / self.n
-        idx = int(self.rng.choice(self.n, p=x))
-        self.pending = idx, float(x[idx])
-        return idx, x
-
-    @torch.inference_mode()
-    def end_episode(self, trajectory, reward):
-        if self.pending is None:
-            raise RuntimeError('No actor was selected for this episode')
-        idx, probability = self.pending
-        if self.mode in ('lp', 'argmax', 'interpolation'):
-            self.z = [m.advance(z, trajectory, idx, reward) for m,z in zip(self.model, self.z)]
-        elif self.mode == 'exp3':
-            self.log_weights[idx] += .1 / self.n * ((reward + 1.) / 2.) / probability
-        self.pending = None
-        self.steps += 1
