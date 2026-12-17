@@ -1,11 +1,11 @@
 extends: leduc.yaml
-output_root: outputs_online_lp_warm50
-warmstart_br_rounds: 50
+output_root: outputs_online_lp_warm100_expand102
+warmstart_br_rounds: 100
 methods: [dace]
 seeds: [11, 22, 33]
 exact_payoffs: false
 payoff_eval_episodes: 16384
-expansion_blocks: 51
+expansion_blocks: 102
 risk_grid: [0.025]
 cycle_targets: true
 relative_search: true
