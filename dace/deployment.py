@@ -107,7 +107,7 @@ class OnlineAgent(EpisodeAgent):
             return np.full(self.n, 1. / self.n)
         if self.mode == 'selfplay':
             return self._one_hot(-1)
-        if self.steps == 0 or self.mode == 'nash':
+        if self.mode == 'nash' or (self.steps == 0 and self.mode != 'no_history'):
             return self.anchor.copy()
         if self.mode == 'exp3':
             weights = np.exp(self.log_weights - self.log_weights.max())

@@ -99,7 +99,7 @@ for hand in range(4):
     print(hand + 1, i, x, agent.last_lp)
 ~~~
 
-主方法为 `lp`。`no_history` 和 `random_context` 沿用同一求解器，分别使用初始状态和随机状态。`argmax` 直接选择预测最高的一行，可能越线。`interpolation` 仅属于 Nash 对照。旧版候选筛选已退出主流程。
+主方法为 `lp`。`no_history` 从首手就用预测器初始状态求解 LP，全程忽略对局反馈。`random_context` 首手使用基准，随后使用随机状态求 LP。`argmax` 直接选择预测最高的一行，可能越线。`interpolation` 仅属于 Nash 对照。旧版候选筛选已退出主流程。
 
 ## 5. 从哪看数据
 

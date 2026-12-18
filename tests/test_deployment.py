@@ -19,6 +19,25 @@ class Predictor:
         return torch.tensor([[0., .4, .3] if z > 0 else [0., .3, .4]])
 
 
+def test_no_history_optimizes_from_first_hand_without_consuming_feedback():
+    class EmptyHistoryPredictor(Predictor):
+        def advance(self, *args):
+            raise AssertionError('No-history must never consume a trajectory')
+
+    matrix = np.array([[0., 0.], [-.2, .3], [.3, -.2]])
+    make = agent_factory(range(3), matrix, dict(anchor=[1.]), [EmptyHistoryPredictor()],
+                         'no_history', 0.)
+    for seed in (7, 8):
+        agent = make(seed)
+        for reward in (1., -1., .5):
+            _, x = agent.begin_episode()
+            np.testing.assert_allclose(x, [0., .4, .6])
+            assert agent.last_lp['value'] == pytest.approx(.36)
+            agent.end_episode([], reward)
+        agent.reset()
+        np.testing.assert_allclose(agent.begin_episode()[1], [0., .4, .6])
+
+
 def make_agent(**extra):
     # Either specialist alone violates one column. Together they beat the anchor.
     matrix = [[0., 0.], [-.2, .3], [.3, -.2]]
