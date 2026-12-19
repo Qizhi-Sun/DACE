@@ -118,7 +118,9 @@ def frontiers(game,run,cfg,cache,risks,targets,holdout):
                     feasible_fraction=observed.feasible.mean(),
                     grid_average=observed.oracle_return.mean() if feasible else np.nan,
                     marginal_contribution=observed.gain.mean() if observed.gain.notna().all() else np.nan)
-        if game.name in ('kuhn_poker','leduc_poker'):
+        if cfg.get('risk_search'):
+            stat['static_estimator'] = 'sampled_frontier_only'
+        elif game.name in ('kuhn_poker','leduc_poker'):
             from dace.poker import static_poker
             stat.update(static_poker(game, P, Q, M))
             stat['unilateral_exploitability'] = max(0.,ref-stat['worst_response_return'])
@@ -217,6 +219,17 @@ def evaluate(game,cfg,run,suite):
     _,risks = build_bank(game,cfg,seed,'risk')
     _,holdout = build_bank(game,cfg,seed,'holdout')
     cache = PayoffCache(game,cfg,seed,run)
+    if cfg.get('risk_search') and suite in ('all', 'audit') and not (run/'coverage.csv').exists():
+        from dace.risk import audit_bank, MatchSampler
+        from dace.lp import padded_anchor
+        sampler = MatchSampler(game)
+        if game.name in ('kuhn_poker','leduc_poker'):
+            from dace.poker import PokerSampler
+            sampler = PokerSampler(game)
+        opts = cfg['risk_search']
+        rows = audit_bank(sampler, P, holdout, M, padded_anchor(final['anchor'], len(P)),
+                          cfg['risk_grid'][0], seed, opts['checks'], opts['error'])
+        as_csv(pd.DataFrame(rows), run/'coverage.csv')
     if suite in ('all','frontier') and not (run/'static.csv').exists():
         frontiers(game,run,cfg,cache,risks,targets,holdout)
     if suite == 'frontier':
@@ -264,7 +277,7 @@ def evaluate(game,cfg,run,suite):
         for path in paths:
             for owned in [path,path.with_suffix('.curve.csv'),path.with_suffix('.summary.csv')]:
                 owned.unlink(missing_ok=True)
-    if (suite in ('all', 'adaptation') and game.name in ('leduc_poker', 'kuhn_poker')
+    if (not cfg.get('risk_search') and suite in ('all', 'adaptation') and game.name in ('leduc_poker', 'kuhn_poker')
             and not (run/'online_risk.csv').exists()):
         from dace.poker import audit_mixtures
         with pq.ParquetFile(run/'match_returns.parquet') as file:

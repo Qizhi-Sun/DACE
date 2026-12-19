@@ -7,6 +7,7 @@ import numpy as np
 from dace.engine import payoff, uniform_policy
 from dace.experiment import METHODS, json_file, lock, standard_psro_budgets, stream
 from dace import checkpoints as store
+from dace import risk
 from dace.lp import nash, padded_anchor, relative_floor, sequence_game_value, solve_frontier
 from dace.ppo import train_br, train_relative_rival, train_selfplay
 from dace.scheduler import TaskScheduler
@@ -82,7 +83,7 @@ class _Population:
         self.tables, self.eval_count = _update_tables(
             self.game, self.cfg, self.seed, self.P, self.Q, self.T, self.tables, self.registry, self.sampler)
 
-    def checkpoint(self, stage, block, reference, source, events):
+    def checkpoint(self, stage, block, reference, source, events, *, search=None):
         M, R = self.tables["M"], self.tables["R"]
         x, y, v = nash(M)
         if reference is None:  # internal warm cache before the common reference is known
@@ -109,10 +110,14 @@ class _Population:
                     oracle_events=events, frontiers=[
                         _frontier_link(sol, self.T[t // len(grid)].policy_id, grid[t % len(grid)], baseline)
                         for t, sol in enumerate(solutions)])
+        if search is not None:
+            snap['search'] = search
+        elif prev and 'search' in prev:
+            snap['search'] = prev['search']
         json_file(self.run / "checkpoints" / store.version_path(version, "json"), snap)
         self.snap = snap
         # JSON checkpoints are the source of truth. Publish cumulative tables once per block.
-        if stage in ("risk_b", "selfplay", "standard_nash"):
+        if stage in ("risk_b", "selfplay", "standard_nash") and search is None:
             store.publish(self.run)
 
     def start(self, targets):
@@ -229,6 +234,59 @@ class _Population:
                               own=self.Q if method == "psd" else None)
         self.add_rival(b, event, "risk_b", block)
 
+    def search(self, method):
+        """One restartable response. Rejected probes also consume their budget."""
+        s, cfg = self.snap, self.cfg
+        block, version = s['block'], s['version']
+        options = cfg['risk_search']
+        state = s.get('search')
+        if state is None or state['last'] < block:
+            state = risk.cycle_budget(block, len(self.T), cfg['expansion_blocks'])
+        M, R = self.tables['M'], self.tables['R']
+        sigma, = cfg['risk_grid']
+        p = padded_anchor(s['anchor'], len(self.P))
+        if state['next'] is None:
+            k = s['oracle_events'][0]['task_id']
+            kind, objective = 'initial', R[:, k]
+        else:
+            task = state['next']
+            k, kind, objective = task['k'], task['kind'], task['objective']
+        mix = solve_frontier(M, objective, relative_floor(M, p, sigma)).x
+        seed = stream(self.seed, 'risk-search', version)
+        name = f'{method}.s{self.seed}.probe.{version}'
+        steps = cfg['br_steps']
+        rival, stats = train_relative_rival(self.game, self.P, p, mix, steps, seed, cfg, name)
+        count, checks = cfg['payoff_eval_episodes'], options['checks']
+        sampler = self.sampler or risk.MatchSampler(self.game)
+        result = risk.probe(sampler, self.P, rival, p, mix, M, sigma, seed, count, checks, options['error'])
+        admitted = risk.decide(result, p, mix, sigma)
+        self.eval_count = len(self.P)*count + 3*checks
+        if admitted:
+            self.Q.append(rival)
+            self.scheduler.new_risk()
+            store.register(self.run, self.registry, [rival])
+            store.append_column(self.tables, self.registry, name, result, count)
+        state = risk.next_challenge(state, block, k, R, result, admitted, seed)
+        event = dict(stage='risk_b', block=block, player=1, policy_id=name, seed=seed,
+                     matrix_version=version, steps=steps, stats=stats, target_id=s['T'][k],
+                     kind=kind, objective=np.asarray(objective).tolist(), epsilon=sigma,
+                     anchor=p.tolist(), challenged=mix.tolist(), witness=result.witness.tolist(),
+                     evidence=result.evidence, admitted=admitted, reward=cfg['relative_reward'],
+                     opponents=s['P']*2, w=(np.r_[p, mix]*.5).tolist())
+        self.checkpoint('risk_b', block, s['v_ref'], s['reference_source'], [event], search=state)
+
+    def expand_with_search(self, method):
+        # Stage and outstanding LP objective are committed together on each call.
+        while True:
+            snap = self.snap
+            if snap['stage'] == 'adaptive_a' or snap.get('search', {}).get('next'):
+                self.search(method)
+                continue
+            block = 0 if snap['stage'] in ('warm', 'init') else snap['block'] + 1
+            if block >= self.cfg['expansion_blocks']:
+                return
+            self.expand_a(method, 'adaptive_a', block)
+
     def add_rival(self, b, event, stage, block):
         self.Q.append(b)
         self.scheduler.new_risk()
@@ -309,6 +367,12 @@ def _validate(cfg, method, targets):
         raise ValueError("risk_grid must contain finite, nonnegative budgets")
     if cfg.get("cycle_targets") and len(grid) != 1:
         raise ValueError("Cyclic targets require exactly one risk budget")
+    if cfg.get('risk_search') is not None:
+        opts = cfg['risk_search']
+        if (method not in ('dace', 'target_only') or not cfg.get('cycle_targets')
+                or cfg['exact_payoffs'] or cfg.get('relative_reward') not in ('conditional','signed')
+                or min(cfg['payoff_eval_episodes'], opts['checks']) < 2 or not 0 < opts['error'] < 1):
+            raise ValueError('Risk search requires sampled cyclic DACE with a valid confirmation budget')
     if min(cfg["expansion_blocks"], cfg["warmstart_br_rounds"]) < 0 or cfg["br_steps"] <= 0:
         raise ValueError("invalid oracle training budget")
 
@@ -343,7 +407,9 @@ def train_population(game, cfg, method, seed, run, targets):
             if "anchor" not in pop.snap:
                 raise ValueError("Cannot resume a pre-column-floor population")
             completed = pop.snap["version"] - warm
-            if method == "nash_standard":
+            if cfg.get('risk_search') is not None:
+                pop.expand_with_search(method)
+            elif method == "nash_standard":
                 budgets = standard_psro_budgets(cfg)
                 for i in range(completed, len(budgets)):
                     pop.add_nash_pair(method, "standard_nash", i, pop.snap["v_ref"],

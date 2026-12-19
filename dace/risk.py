@@ -94,3 +94,53 @@ def audit_bank(sampler, actors, rivals, M, anchor, sigma, seed, count, error=.05
                          status='violation' if bounds[0] > sigma else
                          'below' if bounds[2] <= sigma else 'unresolved'))
     return rows
+
+
+def cycle_budget(block, targets, blocks, coverage=True):
+    """Reserve one initial challenge per target and share the remaining calls."""
+    size = min(targets, blocks - block)
+    explore = size // 2 if coverage else 0
+    return dict(last=block+size-1, repeat=size-explore, explore=explore, next=None)
+
+
+def next_challenge(budget, block, k, objectives, probe_result, admitted, seed):
+    """Schedule a fresh LP on the updated matrix. Return None to advance the actor."""
+    state = dict(budget, next=None)
+    end = block == state['last']
+    # Keep a single difficult task from exhausting the entire cycle. At
+    # the last block, spend the balance on fresh directions and revisits.
+    used = budget.get('used', 0) if budget['next'] else 0
+    if used >= 2 and not end:
+        return state
+    e = probe_result.evidence
+    if state['repeat'] and admitted and e['task']['status'] == 'violation' and used < 2:
+        kind = 'repeat'
+        objective = np.asarray(budget['next']['objective']) if budget['next'] else objectives[:, k]
+        state['repeat'] -= 1
+    elif state['explore'] and (end or e['boundary']['status'] != 'below'):
+        state['explore'] -= 1
+        if state['explore'] % 2 == 0:
+            kind, objective = 'boundary', -probe_result.column
+        else:
+            # No test histories: include objectives between the training targets.
+            weights = np.random.default_rng(seed).dirichlet(np.ones(objectives.shape[1]))
+            kind, objective = 'blend', objectives @ weights
+    elif end and state['repeat']:
+        # Spend any unused repeats revisiting other objectives on the latest bank.
+        state['repeat'] -= 1
+        k = (k+1) % objectives.shape[1]
+        kind, objective = 'revisit', objectives[:, k]
+    else:
+        return state
+    state['used'] = used+1
+    state['next'] = dict(kind=kind, k=int(k), objective=objective.tolist())
+    return state
+
+
+def decide(sample, anchor, mix, sigma):
+    """Require both independent evidence and a separating matrix column."""
+    for key, x in [('task', mix), ('boundary', sample.witness)]:
+        if (sample.evidence[key]['status'] == 'violation'
+                and (anchor-x) @ sample.column > sigma + 1e-7):
+            return key
+    return None

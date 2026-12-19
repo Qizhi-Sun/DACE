@@ -44,3 +44,70 @@ def test_probe_separates_old_feasible_set_and_fresh_data():
     assert report['estimate'] == pytest.approx(.3)
     updated = boundary(np.c_[M, actors], anchor, .025, actors)
     assert (anchor-updated) @ actors == pytest.approx(.025)
+
+
+def test_adaptive_search_resume_and_final_budget(tmp_path, monkeypatch):
+    from dace import population, checkpoints, risk
+    from dace.experiment import config, require_final
+    from dace.engine import Game, rule_policy
+
+    cfg = config('configs/leduc_dace_smoke.yaml')
+    cfg.update(game='kuhn_poker', method='dace', br_steps=48, expansion_blocks=3,
+               relative_reward='conditional', risk_search=dict(checks=64, error=.05))
+    game = Game(cfg['game'])
+    targets = [rule_policy(game, f't{i}', i) for i in range(2)]
+    args = game, cfg, 'dace', 11, tmp_path, targets
+    original = risk.probe
+    calls = []
+
+    def interrupt(*args):
+        if len(calls) == 1:
+            raise KeyboardInterrupt
+        result = original(*args)
+        calls.append(result)
+        return result
+
+    def forbidden(*args):
+        raise AssertionError("unexpected exact solver")
+
+    monkeypatch.setattr(population, '_exact_reference', forbidden)
+    monkeypatch.setattr(risk, 'probe', interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        population.train_population(*args)
+    saved = checkpoints.latest(tmp_path)
+    assert saved['search']['next']['kind'] == 'boundary'
+    assert saved['oracle_events'][0]['admitted'] is None
+    with pytest.raises(ValueError):
+        require_final(tmp_path, cfg)
+    monkeypatch.setattr(risk, 'probe', original)
+    population.train_population(*args)
+    last = require_final(tmp_path, cfg)
+    assert last['version'] == 10 and last['total_br_steps'] == 11*48
+    assert last['search']['next'] is None and last['m'] == 2
+    snaps = checkpoints.population_checkpoints(tmp_path)
+    probes = [s for s in snaps if s['stage'] == 'risk_b']
+    assert len(probes) == 6
+    for s in probes:
+        e, = s['oracle_events']
+        with np.load(tmp_path/s['matrices']) as data:
+            assert ((np.array(e['anchor'])-e['challenged']) @ data['M']).max() < .0250001
+    population.train_population(*args)
+    assert checkpoints.latest(tmp_path) == last
+
+
+def test_confirmed_separation_preserves_draws_and_needs_reoptimization():
+    from dace import checkpoints, risk
+    p, x = np.eye(2)
+    m = np.array([0., -.3])
+    e = {'task': {'status':'violation'}, 'boundary': {'status':'below'}}
+    sample = risk.Probe(m, np.array([.1,.1]), np.array([21,22], dtype=np.uint32), x, e)
+    assert risk.decide(sample, p, x, .025) == 'task'
+    state = risk.next_challenge(risk.cycle_budget(0, 2, 2), 0, 0, np.eye(2), sample, 'task', 1)
+    assert state['next']['kind'] == 'repeat' and state['repeat'] == 0
+    tables = dict(M=np.zeros((2,1)), M_var=np.zeros((2,1)), M_count=np.ones((2,1),int),
+                  M_seed=np.zeros((2,1),np.uint32), Q_ids=np.array(['b']), Q_hashes=np.array(['h']))
+    checkpoints.append_column(tables, {'long-name': {'sha256':'s'}}, 'long-name', sample, 200)
+    assert tables['Q_ids'].tolist() == ['b','long-name']
+    np.testing.assert_array_equal(tables['M_seed'][:,1], sample.seeds)
+    assert np.all(tables['M_count'][:,1] == 200)
+    assert (p-x) @ tables['M'][:,1] > .025

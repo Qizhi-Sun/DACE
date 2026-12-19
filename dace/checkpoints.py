@@ -94,6 +94,15 @@ def register(run, registry, policies):
         registry[key] = {"path": str(rel), "sha256": file_hash(run / rel)}
 
 
+def append_column(tables, registry, name, result, count):
+    """Keep exactly the screened sample and identity when a probe is admitted."""
+    tables['Q_ids'] = np.append(tables['Q_ids'], name)
+    tables['Q_hashes'] = np.append(tables['Q_hashes'], registry[name]['sha256'])
+    values = (result.column, result.variance, np.full(len(result.column), count), result.seeds)
+    for key, column in zip(('M', 'M_var', 'M_count', 'M_seed'), values):
+        tables[key] = np.column_stack((tables[key], column))
+
+
 def save_matrices(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=path.parent, delete=False) as f:

@@ -1,0 +1,4 @@
+extends: leduc_dace.yaml
+output_root: outputs_sampling_population
+relative_reward: conditional
+risk_search: {checks: 65536, error: 0.05}
