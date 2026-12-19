@@ -77,7 +77,7 @@ def paired(args):
                 rows.append(row)
                 print(row, flush=True)
                 frame = pd.DataFrame(rows)
-                write_text(out / 'results.csv', frame.to_csv(index=False))
+                write_text(out / 'results.csv', frame.to_csv(index=False, lineterminator='\n'))
                 complete = frame.groupby(['seed','block']).reward.transform('size') == 2
                 if complete.any():
                     data = frame[complete].copy()
@@ -87,7 +87,7 @@ def paired(args):
                         tasks=('task','size'), mean_task=('task','mean'), mean_boundary=('boundary','mean'),
                         task_hits=('task_confirmed','sum'), boundary_hits=('boundary_confirmed','sum'),
                         seconds=('seconds','sum'))
-                    write_text(out / 'paired_summary.csv', summary.to_csv())
+                    write_text(out / 'paired_summary.csv', summary.to_csv(lineterminator='\n'))
 
 
 def main():
@@ -100,6 +100,8 @@ def main():
     p.add_argument('--checks', type=int, default=65536)
     p.add_argument('--limit', type=int)
     args = p.parse_args()
+    if min(args.steps, args.samples, args.checks) < 2 or (args.limit is not None and args.limit < 1):
+        p.error("Invalid sampling or training budget")
     out = Path(args.output)
     with lock(out / '.lock'):
         locked_config(out, vars(args))
