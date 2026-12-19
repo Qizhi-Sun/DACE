@@ -1,0 +1,96 @@
+"""Sampling and LP separation for a frozen population. No game-tree solver."""
+from dataclasses import dataclass
+
+import numpy as np
+
+from dace.engine import play
+from dace.experiment import stream
+from dace.lp import relative_floor, solve_frontier
+
+
+class MatchSampler:
+    """Fallback for games without the vectorized poker simulator."""
+
+    def __init__(self, game):
+        self.game = game
+
+    def draw(self, actors, weights, rival, seed, count):
+        rng = np.random.default_rng(seed)
+        indices = rng.choice(len(actors), size=count, p=weights)
+        seeds = rng.integers(2**63, size=count, dtype=np.uint64)
+        return np.array([play(self.game, actors[i], rival, int(s))[1] for i, s in zip(indices, seeds)])
+
+
+def sampled_column(sampler, actors, rival, seed, count):
+    """One independent Monte Carlo estimate per actor, with replayable seeds."""
+    seeds = np.array([stream(seed, 'row', i) for i in range(len(actors))], dtype=np.uint32)
+    draws = (sampler.draw([a], [1.], rival, int(s), count) for a, s in zip(actors, seeds))
+    means, variances = zip(*((v.mean(), v.var(ddof=1)) for v in draws))
+    return np.array(means), np.array(variances), seeds
+
+
+def boundary(M, anchor, sigma, column):
+    """Minimize return against the probe under *pre-insertion* constraints."""
+    return solve_frontier(M, -np.asarray(column), relative_floor(M, anchor, sigma)).x
+
+
+def radius(variance, n, error, width=4.):
+    """Two-sided empirical Bernstein radius, fixed n. Normalized returns in [-1,1]."""
+    if n < 2 or not 0 < error < 1:
+        raise ValueError("Need at least two observations and error in (0,1)")
+    log = np.log(4 / error)
+    return np.sqrt(2 * variance * log / n) + 7 * width * log / (3 * (n - 1))
+
+
+def confirm(sampler, actors, rival, anchor, mixtures, seed, count, sigma, error):
+    """Fresh paired data after selection. Simultaneous intervals for this call."""
+    base = sampler.draw(actors, anchor, rival, seed, count)
+    results = {}
+    for key, x in mixtures.items():
+        d = base - sampler.draw(actors, x, rival, seed, count)
+        delta = float(d.mean())
+        half = float(radius(d.var(ddof=1), count, error / len(mixtures)))
+        status = 'violation' if delta - half > sigma else 'below' if delta + half <= sigma else 'unresolved'
+        results[key] = dict(mean=delta, lower=delta-half, upper=delta+half, status=status)
+    return results
+
+
+@dataclass
+class Probe:
+    column: np.ndarray
+    variance: np.ndarray
+    seeds: np.ndarray
+    witness: np.ndarray
+    evidence: dict
+
+
+def probe(sampler, actors, rival, anchor, mix, M, sigma, seed, count, checks, error):
+    column, variance, seeds = sampled_column(sampler, actors, rival, stream(seed, 'screen'), count)
+    witness = boundary(M, anchor, sigma, column)
+    check_seed = stream(seed, 'confirm')
+    evidence = confirm(sampler, actors, rival, anchor, dict(task=mix, boundary=witness),
+                       check_seed, checks, sigma, error)
+    evidence.update(task_estimate=float((anchor-mix) @ column),
+                    boundary_estimate=float((anchor-witness) @ column),
+                    confirm_seed=check_seed, count=checks, error=error)
+    return Probe(column, variance, seeds, witness, evidence)
+
+
+def audit_bank(sampler, actors, rivals, M, anchor, sigma, seed, count, error=.05):
+    """Cover all mixtures for the given held-out rivals, not all possible opponents."""
+    rows = []
+    for j, rival in enumerate(rivals):
+        key = stream(seed, 'audit', j)
+        base = sampler.draw(actors, anchor, rival, key, count)
+        d, width = [], []
+        for actor in actors:
+            draws = base - sampler.draw([actor], [1.], rival, key, count)
+            d.append(draws.mean())
+            width.append(radius(draws.var(ddof=1), count, error / (len(actors) * len(rivals))))
+        d, width = np.array(d), np.array(width)
+        floor = relative_floor(M, anchor, sigma)
+        bounds = [solve_frontier(M, obj, floor).value for obj in (d-width, d, d+width)]
+        rows.append(dict(rival=rival.policy_id, lower=bounds[0], estimate=bounds[1], upper=bounds[2],
+                         status='violation' if bounds[0] > sigma else
+                         'below' if bounds[2] <= sigma else 'unresolved'))
+    return rows

@@ -33,6 +33,7 @@ class Episode:
     indices: list = field(default_factory=list)
     last_return: float = 0.
     bootstrap: float = 0.
+    opponent_trace: list = field(default_factory=list)
 
 
 @dataclass
@@ -47,12 +48,13 @@ class Batch:
 
 
 class Rollout:
-    def __init__(self, game, model, device, opponents, weights, player, streams):
+    def __init__(self, game, model, device, opponents, weights, player, streams, trace=False):
         self.game, self.model, self.device = game, model, device
         self.opponents, self.weights, self.player = opponents, weights, player
         self.chance_rng, self.action_rng, self.opponent_rng, self.reset_rng = streams
         self.counts = np.zeros(len(opponents), dtype=int)
         self.env_steps = self.episodes = 0
+        self.trace = trace
 
     def reset(self):
         seat = self.player if self.player is not None else int(self.reset_rng.integers(2))
@@ -76,8 +78,10 @@ class Rollout:
             obs, masks = (np.stack(x) for x in zip(*inputs))
             probs = (self.network(obs, masks)[0] if index == -1
                      else _batch_probs(self.opponents[index], obs, masks))
-            for episode, p in zip(group, probs):
+            for episode, p, inputs_at_step in zip(group, probs, inputs):
                 result[id(episode)] = categorical(p, self.opponent_rng)
+                if self.trace:
+                    episode.opponent_trace.append((*inputs_at_step, result[id(episode)]))
         return result
 
     def advance_to_learner(self, episodes):
@@ -174,6 +178,32 @@ def _psd(batch, reference, hull, current, obs, masks):
     return best_log_probs, best_kl, episode_weights / episode_weights.mean(), float(best_score)
 
 
+def conditional_weights(episodes, actors, anchor, mixture):
+    """Posterior difference P(anchor | trajectory) - P(mixture | trajectory).
+
+    Only the frozen actors' likelihoods differ between branches. A single actor
+    generates the whole hand, so sum log probabilities before mixing actors.
+    """
+    anchor, mixture = map(np.asarray, (anchor, mixture))
+    active = np.flatnonzero(anchor + mixture)
+    lengths = [len(ep.opponent_trace) for ep in episodes]
+    if not sum(lengths):
+        return np.zeros(len(episodes))
+    obs, masks, actions = map(np.stack, zip(*(row for ep in episodes for row in ep.opponent_trace)))
+    ids = np.repeat(np.arange(len(episodes)), lengths)
+    log_lik = np.zeros((len(episodes), len(active)))
+    for k, i in enumerate(active):
+        probs = _batch_probs(actors[i], obs, masks)[np.arange(len(ids)), actions]
+        with np.errstate(divide="ignore"):
+            np.add.at(log_lik[:, k], ids, np.log(probs))
+    top = log_lik.max(axis=1, keepdims=True)
+    if not np.isfinite(top).all():
+        raise ValueError("No active policy supports the sampled trajectory")
+    likelihood = np.exp(log_lik - top)
+    left, right = likelihood @ anchor[active], likelihood @ mixture[active]
+    return (left - right) / (left + right)
+
+
 def _advantages(batch, gamma, gae_lambda):
     advantages = np.zeros(len(batch.actions), np.float32)
     for episode in batch.episodes:
@@ -188,7 +218,7 @@ def _advantages(batch, gamma, gae_lambda):
 
 
 def _train(game, opponents, probs, player, steps, seed, cfg, policy_id, own_population,
-           *, reward_signs=None):
+           *, reward_signs=None, branches=None):
     started = time.perf_counter()
     if steps <= 0:
         raise ValueError("steps must be positive")
@@ -207,7 +237,7 @@ def _train(game, opponents, probs, player, steps, seed, cfg, policy_id, own_popu
     model.to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=ppo["lr"])
     rngs = [np.random.default_rng(s) for s in streams[1:]]
-    rollout = Rollout(game, model, device, opponents, probs, player, rngs[:4])
+    rollout = Rollout(game, model, device, opponents, probs, player, rngs[:4], trace=branches is not None)
     def snapshot():
         return Policy("mlp", game, policy_id, seed,
                       {k: v.detach().cpu().numpy() for k, v in model.actor.state_dict().items()})
@@ -232,7 +262,15 @@ def _train(game, opponents, probs, player, steps, seed, cfg, policy_id, own_popu
         rollout_seconds += synchronized_time() - begin_collection
         truncations += sum(not episode.state.is_terminal() for episode in batch.episodes)
         size = len(batch.actions)
-        if reward_signs is not None:
+        if branches is not None:
+            # Commit the conditional reward only at settlement. A truncated
+            # final trajectory uses the critic bootstrap, never a future label.
+            weights = conditional_weights(batch.episodes, opponents, *branches)
+            batch.rewards = [0.] * size
+            for ep, weight in zip(batch.episodes, weights):
+                if ep.indices and ep.state.is_terminal():
+                    batch.rewards[ep.indices[-1]] = -weight * ep.last_return
+        elif reward_signs is not None:
             # Sign depends on the sampled opponent, never on a feature seen by B.
             # The critic already predicts the signed return, including bootstraps.
             for ep in batch.episodes:
@@ -298,6 +336,12 @@ def train_br(game, opponents, probs, player, steps, seed, cfg, policy_id, own_po
 
 def train_relative_rival(game, actors, anchor, mixture, steps, seed, cfg, policy_id):
     """B maximizes half of u(anchor,B) - u(mixture,B), without observing the branch."""
+    reward = cfg.get("relative_reward", "signed")
+    if reward == "conditional":
+        return _train(game, actors + actors, np.r_[anchor, mixture] * .5, 1, steps,
+                      seed, cfg, policy_id, None, branches=(anchor, mixture))
+    if reward != "signed":
+        raise ValueError(f"Unknown relative reward: {reward}")
     return _train(game, actors + actors, np.r_[anchor, mixture] * .5, 1, steps,
                   seed, cfg, policy_id, None, reward_signs=np.repeat([-1., 1.], len(actors)))
 
