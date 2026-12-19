@@ -52,7 +52,9 @@ def missing_results(grid):
             yield path, '种群检查点'
             continue
         names = ARTIFACTS
-        if cfg['game'] in ('kuhn_poker', 'leduc_poker'):
+        if cfg.get('risk_search'):
+            names += ('coverage.csv',)
+        elif cfg['game'] in ('kuhn_poker', 'leduc_poker'):
             names += ('online_risk.csv',)
         if needs_context(cfg['method']):
             names += ('context.pt', 'context_metrics.json')
@@ -72,7 +74,9 @@ def load_runs(grid):
         expected = set(combinations(cfg))
         bank = pd.DataFrame(json.loads((path / 'test_split.json').read_text()))
         families = bank.set_index('identity')['family']
-        if cfg['game'] in ('kuhn_poker', 'leduc_poker'):
+        if cfg.get('risk_search'):
+            tables.setdefault('coverage', [])
+        elif cfg['game'] in ('kuhn_poker', 'leduc_poker'):
             tables.setdefault('online_risk', [])
         for name, parts in tables.items():
             frame = pd.read_csv(path / f'{name}.csv').assign(method=method, seed=seed)
@@ -204,12 +208,16 @@ def figures(tables, folder, h, eps):
     static = final_rows(tables['static'])
     metrics = ('unilateral_exploitability', 'nash_conv') if 'nash_conv' in static else (
         'reference_relative_shortfall_estimate', 'sampled_nash_conv_lower_estimate')
+    labels = ('Static A shortfall', 'NashConv')
+    if 'coverage' in tables:
+        metrics = ('population_size', 'risk_size')
+        labels = ('Actors', 'Admitted risk policies')
     fig, axes = plt.subplots(2, 2, figsize=(11, 8), layout='constrained')
     for ax, frame, axis, metric, y in zip(
         axes.flat, (frontier, frontier, tables['static'], tables['static']),
         ('epsilon', 'epsilon', 'version', 'version'),
         ('oracle_return', 'feasible', *metrics),
-        ('Feasible oracle return', 'Feasible fraction', 'Static A shortfall', 'NashConv')):
+        ('Feasible oracle return', 'Feasible fraction', *labels)):
         curves(ax, frame, axis, metric, 'method')
         ax.set(xlabel='Risk budget ε' if axis == 'epsilon' else 'Checkpoint', ylabel=y)
     save_figure(fig, folder, 'frontier')
@@ -303,7 +311,8 @@ def markdown_game(cfg, tables, records, folder, base):
              '固定部署、EXP3 和无约束 argmax 使用各自唯一的配置。', ''] + headlines + ['']
 
     board += ['### 抗利用性审计', '',
-              ('静态风险和 NashConv 由扑克博弈树上的精确响应求得。' if 'nash_conv' in static
+              ('采样检查覆盖冻结 LP 可行域，结论只适用于留出对手库。' if 'coverage' in tables
+               else '静态风险和 NashConv 由扑克博弈树上的精确响应求得。' if 'nash_conv' in static
                else '静态风险为相对参考值的 PPO 响应缺口估计。NashConv 基于找到的双方响应，受响应质量和采样误差影响。')
               + '在线审计栏为所选独立响应在留出场次上的己方收益，越高越好。'
               '每个点代表训练种子，菱形代表均值。', '',
@@ -314,7 +323,19 @@ def markdown_game(cfg, tables, records, folder, base):
                   else 'reference_relative_shortfall_estimate')
     conv = 'nash_conv' if 'nash_conv' in static else 'sampled_nash_conv_lower_estimate'
     primary = at_point(audit[audit.selected], h, eps)
-    board += table(['种群', '静态风险 ↓', '静态 NashConv ↓', '主要部署的在线审计收益 ↑'], [
+    labels = ['静态风险 ↓', '静态 NashConv ↓']
+    lower_panels = '下排展示静态单方风险及 NashConv 的训练轨迹。'
+    if 'coverage' in tables:
+        lower_panels = '下排展示己方策略数和入库风险对手数。'
+        static_key, conv = 'population_size', 'risk_size'
+        labels = ['己方策略数', '风险对手数']
+        bounds = []
+        for (method, seed), part in tables['coverage'].groupby(['method', 'seed']):
+            lo, value, hi = part[['lower', 'estimate', 'upper']].max()
+            status = '确认超限' if lo > eps else '受测范围达标' if hi <= eps else '证据不足'
+            bounds.append((NAMES[method], seed, len(part), f'{lo:.5f}', f'{value:.5f}', f'{hi:.5f}', status))
+        board += table(['种群','种子','留出对手数','下界','最大退化估计','上界','判定'], bounds)
+    board += table(['种群', *labels, '主要部署的在线审计收益 ↑'], [
         (NAMES[method], score(by_seed(block, static_key)), score(by_seed(block, conv)),
          score(by_seed(primary[primary.method.eq(method)
                                & primary['mode'].eq(PRIMARY.get(method, 'lp'))], 'heldout_return')))
@@ -324,7 +345,7 @@ def markdown_game(cfg, tables, records, folder, base):
               f'![约束前沿、可行覆盖率与静态审计曲线]({relative(folder / "frontier.png", base)})', '',
               '左上为知道评价目标收益时，种群能达到的潜在收益。右上为逐对手底线下的可行任务比例。'
               '这些底线按本阶段基准在评价风险库上的收益计算，基准本身可行。'
-              '下排展示静态单方风险及 NashConv 的训练轨迹。下表的网格均值仅纳入该种子全部任务可行的情况。'
+              + lower_panels + '下表的网格均值仅纳入该种子全部任务可行的情况。'
               '曲线面积对每个目标的 ε 网格用梯形法积分，目标和种子各自等权。', '',
               f'[矢量版前沿与静态审计图]({relative(folder / "frontier.pdf", base)})', '']
     final = final_rows(tables['frontier'])
