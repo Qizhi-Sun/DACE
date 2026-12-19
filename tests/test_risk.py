@@ -111,3 +111,44 @@ def test_confirmed_separation_preserves_draws_and_needs_reoptimization():
     np.testing.assert_array_equal(tables['M_seed'][:,1], sample.seeds)
     assert np.all(tables['M_count'][:,1] == 200)
     assert (p-x) @ tables['M'][:,1] > .025
+
+
+def test_admission_changes_the_next_lp_and_preserves_new_column(tmp_path, monkeypatch):
+    from dace import population, checkpoints, risk
+    from dace.experiment import config
+    from dace.engine import Game, rule_policy
+
+    cfg = config('configs/leduc_dace_smoke.yaml')
+    cfg.update(game='kuhn_poker', br_steps=48, expansion_blocks=2,
+               relative_reward='conditional', risk_search=dict(checks=64, error=.05))
+    game = Game(cfg['game'])
+    targets = [rule_policy(game, f't{i}', i) for i in range(2)]
+    update = population._update_tables
+
+    def fixed_objective(*args):
+        tables, count = update(*args)
+        tables['R'][:] = 0.
+        if len(tables['M']) >= 3:
+            tables['R'][2, :] = 1.
+            tables['M'][:, :2] = 0.
+        return tables, count
+
+    monkeypatch.setattr(population, '_update_tables', fixed_objective)
+    original = risk.probe
+    seen = []
+
+    def first_column(sampler, actors, rival, p, mix, *args):
+        seen.append(mix)
+        if len(seen) != 1:
+            return original(sampler, actors, rival, p, mix, *args)
+        return risk.Probe(np.array([0., 0., -.25]), np.zeros(3), np.arange(3, dtype=np.uint32),
+                          mix, dict(task=dict(status='violation'), boundary=dict(status='violation')))
+
+    monkeypatch.setattr(risk, 'probe', first_column)
+    P, Q, _, M, _, _ = population.train_population(game, cfg, 'dace', 11, tmp_path, targets)
+    assert seen[0][2] == pytest.approx(1.)
+    assert seen[1][2] == pytest.approx(.1)
+    assert len(P) == 4 and len(Q) == 3
+    np.testing.assert_array_equal(M[:3, 2], [0., 0., -.25])
+    _, restored = checkpoints.deployment_inputs(tmp_path, checkpoints.latest(tmp_path))
+    np.testing.assert_array_equal(M, restored)
