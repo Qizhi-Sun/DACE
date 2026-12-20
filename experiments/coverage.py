@@ -14,13 +14,13 @@ from dace.poker import PokerSampler
 from dace.ppo import train_relative_rival
 
 
-def train_arm(folder, mode, args, game, sampler, cfg, seed, P, p, M, R, order):
+def train_arm(folder, mode, args, game, sampler, cfg, seed, P, p, M, R, order, *, offset=0):
     """Separate challenge schedule from the decision to accept a boundary witness."""
     sigma, = cfg['risk_grid']
     state = risk.cycle_budget(0, len(order), len(order))
     block = 0
     records = []
-    for call in range(2*len(order)):
+    for call in range(offset, offset + 2*len(order)):
         path = folder / f'call_{call:03}.json'
         if not path.exists():
             k, actor = order[block]
@@ -59,6 +59,11 @@ def train_arm(folder, mode, args, game, sampler, cfg, seed, P, p, M, R, order):
                                  column=sample.column.tolist(), evidence=sample.evidence,
                                  policy=registry, state=state, advance=advance))
         record = store.read(path)
+        if (record['call'] != call or record['block'] != block
+                or record['seed'] != stream(seed, 'fixed-population', call)
+                or record['name'] != f's{seed}.{mode}.{call}'
+                or record['stats']['actual_steps'] != args.steps):
+            raise ValueError(f'Checkpoint mismatch: {path}')
         records.append(record)
         if record['decision']:
             M = np.column_stack((M, record['column']))
@@ -68,7 +73,7 @@ def train_arm(folder, mode, args, game, sampler, cfg, seed, P, p, M, R, order):
     return M, records
 
 
-def compare(args, out, seed):
+def frozen_inputs(args, seed):
     source = Path(args.source) / 'leduc' / 'dace' / str(seed)
     cfg = config(source / 'config_resolved.yaml')
     if cfg['exact_payoffs'] or cfg['seed'] != seed or cfg['game'] != 'leduc_poker':
@@ -91,6 +96,12 @@ def compare(args, out, seed):
         order.append((step['oracle_events'][0]['task_id'], step['n']-1))
     assert sorted(k for k, _ in order) == list(range(len(T)))
     order = order[:args.limit]
+    return game, sampler, cfg, P, T, anchor, initial, R, order
+
+
+def compare(args, out, seed):
+    game, sampler, cfg, P, T, anchor, initial, R, order = frozen_inputs(args, seed)
+    sigma, = cfg['risk_grid']
     arms = {}
     for mode in ('original', 'repeat', 'screen', 'coverage'):
         arms[mode] = train_arm(out/mode, mode, args, game, sampler, cfg, seed,

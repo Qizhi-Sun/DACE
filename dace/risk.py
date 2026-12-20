@@ -76,23 +76,32 @@ def probe(sampler, actors, rival, anchor, mix, M, sigma, seed, count, checks, er
     return Probe(column, variance, seeds, witness, evidence)
 
 
+def sample_losses(sampler, actors, rival, anchor, key, count):
+    """One fixed independent audit sample shared by all feasible sets."""
+    base = sampler.draw(actors, anchor, rival, key, count)
+    stats = []
+    for actor in actors:
+        d = base - sampler.draw([actor], [1.], rival, key, count)
+        stats.append((d.mean(), d.var(ddof=1)))
+    return np.asarray(stats).T
+
+
+def audit_column(name, stats, M, floor, sigma, count, error):
+    d, variance = stats
+    width = radius(variance, count, error / len(d))
+    lo, value, hi = [solve_frontier(M, obj, floor).value for obj in (d-width, d, d+width)]
+    return dict(rival=name, lower=lo, estimate=value, upper=hi,
+                status='violation' if lo > sigma else 'below' if hi <= sigma else 'unresolved')
+
+
 def audit_bank(sampler, actors, rivals, M, anchor, sigma, seed, count, error=.05):
     """Cover all mixtures for the given held-out rivals, not all possible opponents."""
     rows = []
+    floor = relative_floor(M, anchor, sigma)
     for j, rival in enumerate(rivals):
         key = stream(seed, 'audit', j)
-        base = sampler.draw(actors, anchor, rival, key, count)
-        d, width = [], []
-        for actor in actors:
-            draws = base - sampler.draw([actor], [1.], rival, key, count)
-            d.append(draws.mean())
-            width.append(radius(draws.var(ddof=1), count, error / (len(actors) * len(rivals))))
-        d, width = np.array(d), np.array(width)
-        floor = relative_floor(M, anchor, sigma)
-        bounds = [solve_frontier(M, obj, floor).value for obj in (d-width, d, d+width)]
-        rows.append(dict(rival=rival.policy_id, lower=bounds[0], estimate=bounds[1], upper=bounds[2],
-                         status='violation' if bounds[0] > sigma else
-                         'below' if bounds[2] <= sigma else 'unresolved'))
+        stats = sample_losses(sampler, actors, rival, anchor, key, count)
+        rows.append(audit_column(rival.policy_id, stats, M, floor, sigma, count, error / len(rivals)))
     return rows
 
 
