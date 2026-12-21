@@ -5,6 +5,68 @@ import numpy as np
 from scipy.optimize import linprog
 
 
+class PayoffLP:
+    """Persistent HiGHS model for max c.x subject to D.x <= sigma and simplex."""
+
+    def __init__(self, D, sigma):
+        from scipy.optimize._highspy._core import HighsLp, _Highs, HighsModelStatus
+        from scipy.sparse import csc_matrix
+
+        self.optimal = HighsModelStatus.kOptimal
+        D = _matrix(D)
+        if not np.isfinite(sigma) or sigma < 0:
+            raise ValueError("Invalid risk budget")
+        self.D, self.sigma = D, sigma
+        m, n = D.shape
+        h = self.h = _Highs()
+        for k, v in [
+            ("output_flag", False),
+            # Reuse SciPy's process-wide scheduler even if linprog initialized it first.
+            ("parallel", "off"),
+            ("presolve", "off"),
+            ("solver", "simplex"),
+            ("primal_feasibility_tolerance", 1e-9),
+            ("dual_feasibility_tolerance", 1e-9),
+        ]:
+            h.setOptionValue(k, v)
+        lp = HighsLp()
+        lp.num_col_, lp.num_row_ = n, m + 1
+        lp.col_cost_ = np.zeros(n)
+        lp.col_lower_, lp.col_upper_ = np.zeros(n), np.full(n, np.inf)
+        lp.row_lower_, lp.row_upper_ = np.r_[np.full(m, -np.inf), 1.0], np.r_[np.full(m, sigma), 1.0]
+        A = csc_matrix(np.vstack((D, np.ones(n))))
+        lp.a_matrix_.start_, lp.a_matrix_.index_, lp.a_matrix_.value_ = A.indptr, A.indices, A.data
+        h.passModel(lp)
+        self.ids = np.arange(n, dtype=np.int32)
+
+    def solve(self, c):
+        h = self.h
+        c = np.asarray(c, dtype=float)
+        if c.shape != self.ids.shape or not np.isfinite(c).all():
+            raise ValueError("Invalid objective")
+        h.changeColsCost(len(c), self.ids, -c)
+        h.run()
+        if h.getModelStatus() != self.optimal:
+            raise RuntimeError(f"LP failed: {h.getModelStatus()}")
+        sol = h.getSolution()
+        x = np.asarray(sol.col_value)
+        if x.min() < -1e-7 or abs(x.sum() - 1) > 1e-7:
+            raise ArithmeticError("Invalid simplex")
+        x = x.clip(0.0)
+        x /= x.sum()
+        # Any nonnegative multiplier gives a valid upper bound.
+        mu = np.maximum(0.0, -np.asarray(sol.row_dual[:-1]))
+        gap = (c - self.D.T @ mu).max() + self.sigma * mu.sum() - c @ x
+        if abs(gap) > 1e-6 or (self.D @ x).max() > self.sigma + 1e-7:
+            raise ArithmeticError("Invalid LP certificate")
+        return x
+
+
+def solve_batch(D, sigma, objectives):
+    solver = PayoffLP(D, sigma)
+    return np.stack([solver.solve(c) for c in objectives])
+
+
 class InfeasibleFrontier(ValueError):
     """No mixture satisfies all requested floors."""
 
