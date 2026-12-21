@@ -6,7 +6,8 @@ from dace.context import Predictor
 from dace.engine import Game, uniform_policy
 from dace.lp import solve_batch, solve_frontier
 from dace.ppo import ActorCritic
-from experiments.ablation import distribution, plan
+from experiments.ablation import FIXED_ARMS, distribution, plan, training_weights
+from experiments.fixed_share import target_order, paired_differences
 from experiments.history import MatchSampler, advance
 from experiments.leduc import LeducSampler
 
@@ -40,6 +41,40 @@ def test_warm_lp_matches_individual_solver():
         expected = solve_frontier(M, c, p @ M - 0.025)
         assert x @ c == pytest.approx(expected.value, abs=1e-7)
         assert (D @ x).max() <= 0.0250001
+
+
+def test_fixed_share_exclusion_and_permutation():
+    mu = np.array([100.0, 0.0, 1.0, 3.0, 0.0])
+    a, b, c = [training_weights(arm, mu, 17, [0]) for arm in FIXED_ARMS]
+    np.testing.assert_allclose(a, [0.5, 0, 0, 0.125, 0.375, 0])
+    np.testing.assert_allclose(b, [0.5, 0, 0.125, 0.125, 0.125, 0.125])
+    np.testing.assert_allclose(c[:2], [0.5, 0])
+    np.testing.assert_allclose(sorted(c[2:]), sorted(a[2:]))
+    assert not np.array_equal(a, c)
+    for arm in FIXED_ARMS:
+        np.testing.assert_allclose(training_weights(arm, [2, 0, 0], 17, [0]), [0.5, 0, 0.25, 0.25])
+        np.testing.assert_allclose(training_weights(arm, mu, 17), training_weights(arm, 3 * mu, 17))
+    order = target_order(1, 6)
+    assert len(order) == 102 and order != target_order(2, 6)
+    for i in range(0, 102, 17):
+        assert sorted(order[i : i + 17]) == list(range(17))
+
+
+def test_fixed_share_compares_paired_runs():
+    import pandas as pd
+
+    frame = pd.DataFrame(
+        [
+            dict(seed=s, trial=t, arm=m, gain=s + t + i, mean_risk=i, peak=i, over_rate=0)
+            for s in (11, 22)
+            for t in range(5)
+            for i, m in enumerate(FIXED_ARMS)
+        ]
+    )
+    out = paired_differences(frame).query("metric=='gain'")
+    assert out.pairs.tolist() == [10, 10]
+    for key in ("low", "delta", "high"):
+        assert out[key].tolist() == [-1, -2]
 
 
 def test_sampled_ppo_replays_legal_player_zero_decisions():

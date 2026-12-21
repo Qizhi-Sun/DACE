@@ -14,6 +14,7 @@ from dace.ppo import train_br
 from experiments.leduc import LeducSampler
 
 ARMS = ("dual", "target", "uniform", "fixed", "shuffle")
+FIXED_ARMS = ("fixed", "fixed_uniform", "fixed_shuffle")
 BASE = Path("outputs_online_lp_warm100_expand102/leduc/dace")
 ROOT = Path("outputs_paired_dace")
 SEEDS = (11, 22)
@@ -23,15 +24,27 @@ BUDGET = 0.025
 def distribution(arm, mu, key):
     """Fixed = 50% risk with normalized dual direction. Uniform/shuffle retain total mass."""
     mu = np.asarray(mu, dtype=float)
-    if arm not in ARMS or not len(mu) or np.any(mu < 0):
+    if (
+        arm not in ARMS + FIXED_ARMS
+        or mu.ndim != 1
+        or not len(mu)
+        or not np.isfinite(mu).all()
+        or np.any(mu < 0)
+    ):
         raise ValueError("Unknown arm or invalid duals")
     total = mu.sum()
     if arm == "target":
         mu = np.zeros_like(mu)
     elif arm == "uniform":
         mu = np.full_like(mu, total / len(mu))
-    elif arm == "fixed":
-        mu = mu / total if total else np.full_like(mu, 1 / len(mu))
+    elif arm in FIXED_ARMS:
+        if arm == "fixed_uniform" or total == 0:
+            mu = np.full_like(mu, 1 / len(mu))
+        else:
+            mu = mu / total
+            if arm == "fixed_shuffle":
+                mu = np.random.default_rng(key).permutation(mu)
+        return np.r_[0.5, 0.5 * mu]
     elif arm == "shuffle":
         mu = np.random.default_rng(key).permutation(mu)
     return np.r_[1.0, mu] / (1 + mu.sum())
@@ -55,16 +68,30 @@ def plan(seed):
 
 def expand(job):
     seed, arm, root, steps, samples, blocks = job
+    train_blocks(seed, arm, root / str(seed) / arm, steps, samples, plan(seed)[:blocks], seed)
+    return seed, arm
+
+
+def training_weights(arm, mu, key, excluded=()):
+    """Keep duplicated opponents in the LP, but exclude them before normalizing or shuffling."""
+    keep = np.ones(len(mu) + 1, dtype=bool)
+    keep[1:][list(excluded)] = False
+    result = np.zeros(len(keep))
+    result[keep] = distribution(arm, np.asarray(mu)[keep[1:]], key)
+    return result
+
+
+def train_blocks(seed, arm, folder, steps, samples, order, run_seed, *, distinct=False):
     game, cfg, P, Q, T, M, R, p = inputs(seed)
     sim = LeducSampler(game)
-    folder = root / str(seed) / arm
-    for block, k in enumerate(plan(seed)[:blocks]):
+    for block, k in enumerate(order):
         path = folder / f"block_{block:02}.json"
         floor = relative_floor(M, p, BUDGET)
         sol = solve_frontier(M, R[:, k], floor)
-        key = stream(seed, "paired-response", block)
-        weights = distribution(arm, sol.mu, stream(key, "shuffle"))
-        name = f"{seed}-{arm}-{block}"
+        key = stream(run_seed, "paired-response", block)
+        excluded = [j for j, rival in enumerate(Q) if distinct and rival.kind == T[k].kind == "uniform"]
+        weights = training_weights(arm, sol.mu, stream(key, "shuffle"), excluded)
+        name = f"{run_seed}-{arm}-{block}"
         if not path.exists():
             print("train", name, "target", k, flush=True)
             mask = weights > 0
@@ -96,6 +123,7 @@ def expand(job):
                     stats=stats,
                     mu=sol.mu.tolist(),
                     weights=weights.tolist(),
+                    excluded=excluded,
                     row=row,
                 ),
             )
@@ -105,6 +133,7 @@ def expand(job):
             rec["k"] != k
             or rec["seed"] != key
             or rec["stats"]["actual_steps"] != steps
+            or not np.allclose(rec["mu"], sol.mu, atol=1e-9, rtol=0)
             or not np.allclose(rec["weights"], weights, atol=1e-9, rtol=0)
             or file_hash(folder / asset["path"]) != asset["sha256"]
         ):
@@ -112,8 +141,20 @@ def expand(job):
         row = np.array(rec["row"])
         M = np.vstack((M, row[: len(Q)]))
         R = np.vstack((R, row[len(Q) :]))
-        print("ready", name, "seconds", round(rec["stats"]["elapsed_seconds"], 2), flush=True)
-    return seed, arm
+        counts = rec["stats"]["opponent_counts"]
+        print(
+            "ready",
+            name,
+            "block",
+            block + 1,
+            "target_p",
+            round(weights[0], 6),
+            "observed",
+            round(counts[0] / sum(counts), 5),
+            "seconds",
+            round(rec["stats"]["elapsed_seconds"], 2),
+            flush=True,
+        )
 
 
 def main():

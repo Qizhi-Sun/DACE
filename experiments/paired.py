@@ -47,14 +47,13 @@ def coverage(seed, M):
 
 def score_arm(job):
     seed, arm = job
-    game, _, P, Q, T, M, R, p = inputs(seed)
-    sim = LeducSampler(game)
     folder = ROOT / "ablation" / str(seed) / arm
-    B, H, attacks = frozen_scores(seed)
-    records = [store.read(folder / f"block_{i:02}.json") for i in range(17)]
+    return score_blocks(seed, arm, folder, (0, 5, 10, 17))
+
+
+def score_chunk(seed, folder, records, sim, P, p, T, attacks, path):
     actors = [store.load_actors(folder, r, [r["name"]])[0] for r in records]
     digest = store.fingerprint([r["registry"] for r in records])
-    path = folder / "paired_scores.npz"
     if not path.exists():
         rivals = list(T)
         for f in attacks:
@@ -76,7 +75,25 @@ def score_arm(job):
     with np.load(path) as data:
         if str(data["digest"]) != digest:
             raise ValueError("Changed policy weights")
-        values = data["values"]
+        return data["values"]
+
+
+def score_blocks(seed, arm, folder, checkpoints):
+    game, _, P, Q, T, M, R, p = inputs(seed)
+    sim = LeducSampler(game)
+    B, H, attacks = frozen_scores(seed)
+    count = checkpoints[-1]
+    records = [store.read(folder / f"block_{i:02}.json") for i in range(count)]
+    chunks = []
+    for start in range(0, count, 17):
+        name = "paired_scores.npz" if start == 0 else f"paired_scores_{start}.npz"
+        chunks.append(
+            score_chunk(seed, folder, records[start : start + 17], sim, P, p, T, attacks, folder / name)
+        )
+        print("audit", seed, arm, folder, min(start + 17, count), flush=True)
+    values = np.column_stack(chunks)
+    if values.shape != (61, count) or not np.isfinite(values).all():
+        raise ValueError("Invalid evaluation matrix")
     B = np.column_stack((B[:, :101], values[:17]))
     H = np.column_stack((H[:, :101], values[17:]))
     steps = []
@@ -97,15 +114,18 @@ def score_arm(job):
                 delta=after - before,
                 target_probability=r["weights"][0],
                 dual_sum=sum(r["mu"]),
+                eligible_dual_sum=sum(
+                    v for j, v in enumerate(r["mu"]) if j not in r.get("excluded", [])
+                ),
                 steps=r["stats"]["actual_steps"],
                 sampled_target=r["stats"]["opponent_counts"][0] / sum(r["stats"]["opponent_counts"]),
             )
         )
     csv(folder / "steps.csv", pd.DataFrame(steps))
     rows = []
-    for n in (0, 5, 10, 17):
+    for n in checkpoints:
         size = 101 + n
-        for eps in GRID if n in (0, 17) else [BUDGET]:
+        for eps in GRID if n in (0, count) else [BUDGET]:
             lp = PayoffLP((p @ M - M[:size]).T, eps)
             X = np.stack([lp.solve(c) for c in R[:size].T])
             gain = -np.diag(X @ B[:, :size].T)
