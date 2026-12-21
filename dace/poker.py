@@ -148,14 +148,17 @@ class PokerSampler:
                         rows = np.flatnonzero(chosen[ix] == j)
                         cdf[rows] = self.table(actor, p)[self.info[node[ix[rows]]]]
                 action[ix] = (cdf[:, :-1] <= (u[ix] * cdf[:, -1])[:, None]).sum(axis=1)
-            parent, act = node[live], action[live]
-            missing = self.edges[parent, act] < 0
-            if missing.any():
-                for edge in np.unique(parent[missing] * self.width + act[missing]):
-                    src, a = divmod(int(edge), self.width)
-                    child = self.add(self.states[src].child(a))
-                    self.edges[src, a] = child
-            node[live] = self.edges[parent, act]
+            node[live] = self.step(node[live], action[live])
+
+    def step(self, parent, act):
+        """Cache only transitions actually sampled from OpenSpiel."""
+        missing = self.edges[parent, act] < 0
+        if missing.any():
+            for edge in np.unique(parent[missing] * self.width + act[missing]):
+                src, a = divmod(int(edge), self.width)
+                child = self.add(self.states[src].child(a))
+                self.edges[src, a] = child
+        return self.edges[parent, act]
 
 
 class ActorPolicy(policy.Policy):

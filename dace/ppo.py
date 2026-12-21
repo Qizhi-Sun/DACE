@@ -218,7 +218,7 @@ def _advantages(batch, gamma, gae_lambda):
 
 
 def _train(game, opponents, probs, player, steps, seed, cfg, policy_id, own_population,
-           *, reward_signs=None, branches=None):
+           *, reward_signs=None, branches=None, rollout_factory=Rollout):
     started = time.perf_counter()
     if steps <= 0:
         raise ValueError("steps must be positive")
@@ -237,7 +237,7 @@ def _train(game, opponents, probs, player, steps, seed, cfg, policy_id, own_popu
     model.to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=ppo["lr"])
     rngs = [np.random.default_rng(s) for s in streams[1:]]
-    rollout = Rollout(game, model, device, opponents, probs, player, rngs[:4], trace=branches is not None)
+    rollout = rollout_factory(game, model, device, opponents, probs, player, rngs[:4], trace=branches is not None)
     def snapshot():
         return Policy("mlp", game, policy_id, seed,
                       {k: v.detach().cpu().numpy() for k, v in model.actor.state_dict().items()})
@@ -325,13 +325,15 @@ def _train(game, opponents, probs, player, steps, seed, cfg, policy_id, own_popu
     return frozen, stats
 
 
-def train_br(game, opponents, probs, player, steps, seed, cfg, policy_id, own_population=None):
+def train_br(game, opponents, probs, player, steps, seed, cfg, policy_id, own_population=None,
+             *, rollout_factory=Rollout):
     probs = np.asarray(probs, dtype=np.float64)
     if player not in (0, 1) or not len(opponents) or len(probs) != len(opponents):
         raise ValueError("BR needs a player seat and aligned opponents/weights")
     if not np.isfinite(probs).all() or np.any(probs < 0) or probs.sum() <= 0:
         raise ValueError("Opponent weights must be finite, nonnegative, and have positive mass")
-    return _train(game, opponents, probs / probs.sum(), player, steps, seed, cfg, policy_id, own_population)
+    return _train(game, opponents, probs / probs.sum(), player, steps, seed, cfg, policy_id, own_population,
+                  rollout_factory=rollout_factory)
 
 
 def train_relative_rival(game, actors, anchor, mixture, steps, seed, cfg, policy_id):
