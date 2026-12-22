@@ -77,14 +77,15 @@ def test_fixed_share_compares_paired_runs():
         assert out[key].tolist() == [-1, -2]
 
 
-def test_sampled_ppo_replays_legal_player_zero_decisions():
+@pytest.mark.parametrize("seat", [0, 1])
+def test_sampled_ppo_replays_legal_both_seats_decisions(seat):
     torch.set_num_threads(1)
     game = Game("leduc_poker")
     sampler = LeducSampler(game)
     rival = uniform_policy(game, "r")
     net = ActorCritic(game)
     rollout = sampler.rollout_factory()(
-        game, net, "cpu", [rival], np.ones(1), 0, [np.random.default_rng(i) for i in range(4)]
+        game, net, "cpu", [rival], np.ones(1), seat, [np.random.default_rng(i) for i in range(4)]
     )
     for n in (1, 99, 2048):
         batch = rollout.collect(n, 64, True)
@@ -93,17 +94,17 @@ def test_sampled_ppo_replays_legal_player_zero_decisions():
             replay = game.game.new_initial_state()
             it = iter(ep.indices)
             for a in ep.state.history():
-                if replay.current_player() == 0:
+                if replay.current_player() == seat:
                     j = next(it)
-                    obs, mask = game.inputs(replay, 0)
+                    obs, mask = game.inputs(replay, seat)
                     np.testing.assert_array_equal(batch.obs[j], obs)
                     assert mask[a] and a == batch.actions[j]
                 replay.apply_action(a)
             assert next(it, None) is None
             if replay.is_terminal():
-                assert batch.rewards[ep.indices[-1]] == replay.returns()[0] / game.scale
+                assert batch.rewards[ep.indices[-1]] == replay.returns()[seat] / game.scale
             else:
-                assert ep is batch.episodes[-1] and replay.current_player() == 0
+                assert ep is batch.episodes[-1] and replay.current_player() == seat
                 assert batch.rewards[-1] == 0.0
 
 

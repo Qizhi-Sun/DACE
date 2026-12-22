@@ -60,7 +60,8 @@ def _update_tables(game, cfg, seed, P, Q, T, previous, registry, sampler=None):
 
 
 class _Population:
-    def __init__(self, game, cfg, seed, run):
+    def __init__(self, game, cfg, seed, run, *, rollout_factory=None):
+        self.rollout_factory = rollout_factory
         self.game, self.cfg, self.seed, self.run = game, cfg, seed, run
         snap = self.snap = store.latest(run)
         self.registry = {} if not snap else snap["registry"].copy()
@@ -132,8 +133,9 @@ class _Population:
         policy_id = f"{method}.s{self.seed}.{stage}.{block}"
         train_seed = stream(self.seed, "population", stage, block, player)
         steps = self.cfg["br_steps"] if steps is None else steps
+        options = {} if self.rollout_factory is None else {"rollout_factory": self.rollout_factory}
         policy, stats = train_br(self.game, opponents, probabilities, player, steps,
-                                 train_seed, self.cfg, policy_id, own_population=own)
+                                 train_seed, self.cfg, policy_id, own_population=own, **options)
         event = dict(stage=stage, block=block, player=player, policy_id=policy_id, seed=train_seed,
                      matrix_version=self.snap["version"], steps=steps,
                      stats=stats, opponents=[p.policy_id for p in opponents],

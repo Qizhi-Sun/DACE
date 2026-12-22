@@ -17,12 +17,14 @@ class LeducSampler(PokerSampler):
         if game.name != "leduc_poker":
             raise ValueError("Expected Leduc poker")
         super().__init__(game)
-        self._obs = self._masks = None
+        self._batch_inputs = [None, None]
 
-    def inputs_for(self, ids):
-        if self._obs is None or len(self._obs) <= ids.max():
-            self._obs, self._masks = map(np.stack, zip(*self.inputs[0]))
-        return self._obs[ids], self._masks[ids]
+    def inputs_for(self, ids, side=0):
+        cache = self._batch_inputs[side]
+        if cache is None or len(cache[0]) <= ids.max():
+            cache = tuple(map(np.stack, zip(*self.inputs[side])))
+            self._batch_inputs[side] = cache
+        return cache[0][ids], cache[1][ids]
 
     def rollout_factory(self):
         return partial(LeducRollout, sampler=self)
@@ -38,8 +40,8 @@ class LeducRollout(Rollout):
 
     def __init__(self, *args, sampler, **kwargs):
         super().__init__(*args, **kwargs)
-        if self.player != 0 or self.trace or not self.opponents:
-            raise ValueError("Only supports player-0 best responses to fixed opponents")
+        if self.player not in (0, 1) or self.trace or not self.opponents:
+            raise ValueError("Only supports fixed-seat best responses to fixed opponents")
         self.sim = sampler
         self.cdfs = None
 
@@ -56,22 +58,26 @@ class LeducRollout(Rollout):
             if not len(live):
                 break
             selected = np.zeros(target, dtype=int)
-            for side, rng in ((-1, self.chance_rng), (0, self.action_rng), (1, self.opponent_rng)):
+            for side, rng in (
+                (-1, self.chance_rng),
+                (self.player, self.action_rng),
+                (1 - self.player, self.opponent_rng),
+            ):
                 ix = np.flatnonzero(turns == side)
                 if not len(ix):
                     continue
                 info = sim.info[nodes[ix]]
                 if side == -1:
                     cdf = sim.chance[nodes[ix]]
-                elif side == 1:
+                elif side != self.player:
                     if self.cdfs is None or self.cdfs.shape[1] <= info.max():
-                        self.cdfs = np.stack([sim.table(o, 1) for o in self.opponents])
+                        self.cdfs = np.stack([sim.table(o, side) for o in self.opponents])
                     cdf = self.cdfs[ids[ix], info]
                 else:
-                    probs, logp, value = self.network(*sim.inputs_for(info))
+                    probs, logp, value = self.network(*sim.inputs_for(info, side))
                     cdf = np.cumsum(probs, axis=1, dtype=float)
                 selected[ix] = actions(cdf, rng.random(len(ix)))
-                if side == 0:
+                if side == self.player:
                     histories.append(
                         (ix, info, selected[ix], value, logp[np.arange(len(ix)), selected[ix]])
                     )
@@ -85,26 +91,35 @@ class LeducRollout(Rollout):
         use = order[:target]
         lengths = np.bincount(games[use])
         if (lengths == 0).any() or len(use) != target:
-            raise AssertionError("First player must act in every Leduc hand")
+            raise AssertionError("Learner must act in every Leduc hand")
         n = len(lengths)
         cut = len(order) > target and games[order[target]] == n - 1
         rewards = np.zeros(target)
-        rewards[lengths.cumsum() - 1] = sim.reward[nodes[:n]]
+        rewards[lengths.cumsum() - 1] = (1 - 2 * self.player) * sim.reward[nodes[:n]]
         if cut:
             rewards[-1] = 0.0
             nxt = order[target]
             lens[n - 1] = np.concatenate(first_steps)[nxt]
             # The state for a truncated hand must itself be nonterminal.
             nodes[n - 1] = np.concatenate(decision_nodes)[nxt]
-        obs, masks = sim.inputs_for(infos[use])
+        obs, masks = sim.inputs_for(infos[use], self.player)
         batch = Batch(
-            obs=obs, masks=masks, actions=acts[use], values=values[use], logps=logps[use], rewards=rewards
+            obs=obs,
+            masks=masks,
+            actions=acts[use],
+            values=values[use],
+            logps=logps[use],
+            rewards=rewards,
         )
         start = 0
         for i, size in enumerate(lengths):
             batch.episodes.append(
                 Episode(
-                    sim.states[nodes[i]], 0, ids[i], range(start, start + size), rewards[start + size - 1]
+                    sim.states[nodes[i]],
+                    self.player,
+                    ids[i],
+                    range(start, start + size),
+                    rewards[start + size - 1],
                 )
             )
             start += size

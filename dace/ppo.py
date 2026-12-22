@@ -218,7 +218,7 @@ def _advantages(batch, gamma, gae_lambda):
 
 
 def _train(game, opponents, probs, player, steps, seed, cfg, policy_id, own_population,
-           *, reward_signs=None, branches=None, rollout_factory=Rollout):
+           *, reward_signs=None, branches=None, rollout_factory=Rollout, continuation=None):
     started = time.perf_counter()
     if steps <= 0:
         raise ValueError("steps must be positive")
@@ -236,6 +236,10 @@ def _train(game, opponents, probs, player, steps, seed, cfg, policy_id, own_popu
         model = ActorCritic(game)
     model.to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=ppo["lr"])
+    # New rollout streams, same actor, critic and Adam moments across training segments.
+    if continuation:
+        model.load_state_dict(continuation["model"])
+        optimizer.load_state_dict(continuation["optimizer"])
     rngs = [np.random.default_rng(s) for s in streams[1:]]
     rollout = rollout_factory(game, model, device, opponents, probs, player, rngs[:4], trace=branches is not None)
     def snapshot():
@@ -315,6 +319,8 @@ def _train(game, opponents, probs, player, steps, seed, cfg, policy_id, own_popu
         optimization_seconds += synchronized_time() - begin_optimization
         actual_steps += size
     frozen = snapshot()
+    if continuation is not None:
+        continuation.update(model=model.state_dict(), optimizer=optimizer.state_dict())
     elapsed = time.perf_counter() - started
     stats = {"actual_steps": actual_steps, "env_steps": rollout.env_steps, "episodes": rollout.episodes,
              "opponent_counts": rollout.counts.tolist(), "elapsed_seconds": elapsed, "updates": updates,
@@ -326,26 +332,29 @@ def _train(game, opponents, probs, player, steps, seed, cfg, policy_id, own_popu
 
 
 def train_br(game, opponents, probs, player, steps, seed, cfg, policy_id, own_population=None,
-             *, rollout_factory=Rollout):
+             *, rollout_factory=Rollout, continuation=None):
     probs = np.asarray(probs, dtype=np.float64)
     if player not in (0, 1) or not len(opponents) or len(probs) != len(opponents):
         raise ValueError("BR needs a player seat and aligned opponents/weights")
     if not np.isfinite(probs).all() or np.any(probs < 0) or probs.sum() <= 0:
         raise ValueError("Opponent weights must be finite, nonnegative, and have positive mass")
     return _train(game, opponents, probs / probs.sum(), player, steps, seed, cfg, policy_id, own_population,
-                  rollout_factory=rollout_factory)
+                  rollout_factory=rollout_factory, continuation=continuation)
 
 
-def train_relative_rival(game, actors, anchor, mixture, steps, seed, cfg, policy_id):
+def train_relative_rival(game, actors, anchor, mixture, steps, seed, cfg, policy_id,
+                         *, rollout_factory=Rollout, continuation=None):
     """B maximizes half of u(anchor,B) - u(mixture,B), without observing the branch."""
     reward = cfg.get("relative_reward", "signed")
     if reward == "conditional":
         return _train(game, actors + actors, np.r_[anchor, mixture] * .5, 1, steps,
-                      seed, cfg, policy_id, None, branches=(anchor, mixture))
+                      seed, cfg, policy_id, None, branches=(anchor, mixture),
+                      rollout_factory=rollout_factory, continuation=continuation)
     if reward != "signed":
         raise ValueError(f"Unknown relative reward: {reward}")
     return _train(game, actors + actors, np.r_[anchor, mixture] * .5, 1, steps,
-                  seed, cfg, policy_id, None, reward_signs=np.repeat([-1., 1.], len(actors)))
+                  seed, cfg, policy_id, None, reward_signs=np.repeat([-1., 1.], len(actors)),
+                  rollout_factory=rollout_factory, continuation=continuation)
 
 
 def train_selfplay(game, steps, seed, cfg, policy_id):
