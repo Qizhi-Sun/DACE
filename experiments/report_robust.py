@@ -1,6 +1,7 @@
 """Produce paired tables and risk-versus-return plots after all panels finish."""
 
 from pathlib import Path
+import numpy as np
 import pandas as pd
 from dace.checkpoints import read
 from dace.experiment import write_text
@@ -96,6 +97,41 @@ def draw(root, summary):
     plt.close(fig)
 
 
+def attribution(root, panels):
+    """Post-freeze diagnostic only. Do not change solutions or the test bank."""
+    from dace.engine import Game
+    from experiments.robust import LeducForm
+
+    form = LeducForm(Game("leduc_poker"))
+    rows = []
+    for panel in panels:
+        with np.load(root / panel / "frozen.npz") as d:
+            anchor, bp, targets = d["base"], d["blueprint"], d["targets"]
+            (x,) = d["plans"][d["method"] == "OX"]
+            target_values = (form.A @ targets.T).T
+            bp_gain = target_values @ (bp - anchor)
+            refinement = ((x - bp) * target_values).sum(axis=1)
+            margin = form.H @ (form.values(x) - form.values(bp))
+            protected = (targets[:, form.pre] * margin.T).sum(axis=1)
+            assert margin.min() >= -1e-7
+            assert np.allclose(x[:, form.early], bp[form.early], atol=1e-8)
+            rows.append(
+                pd.DataFrame(
+                    dict(
+                        panel=panel,
+                        target=np.arange(len(x)),
+                        blueprint_gain=bp_gain,
+                        refinement_gain=refinement,
+                        ox_gain=bp_gain + refinement,
+                        weighted_margin=protected,
+                    )
+                )
+            )
+    table = pd.concat(rows)
+    csv(root / "ox_breakdown.csv", table)
+    return table
+
+
 def make_report(root):
     panels = pd.read_csv(root / "by_panel.csv")
     summary = pd.read_csv(root / "summary.csv")
@@ -133,6 +169,8 @@ def make_report(root):
             )
         )
     csv(root / "costs.csv", pd.DataFrame(costs))
+    parts = attribution(root, panels.panel.unique())
+    assert abs(parts.ox_gain.mean() - primary.loc["OX", "gain"]) < 1e-7
     draw(root, summary)
     lines = [
         "# DACE-C、受限纳什响应与 OX-Search 的配对比较",
@@ -169,6 +207,14 @@ def make_report(root):
         )
     lines.extend(
         [
+            "",
+            "## OX 目标收益的来源",
+            "",
+            f"从百轮基准换成第 151 轮纳什混合，目标收益变化 {parts.blueprint_gain.mean():+.6f}。"
+            f"OX 再调整公共牌后的策略，变化 {parts.refinement_gain.mean():+.6f}，"
+            f"其中 {int((parts.refinement_gain > 0).sum())}/{len(parts)} 个解提高了目标收益。"
+            f"对手按目标打法进入子博弈、随后最优反制时，己方平均改善 {parts.weighted_margin.mean():+.6f}。"
+            "这个量与对手全程沿用目标打法时的实际改善可以不同。见 [逐目标分解](ox_breakdown.csv)。",
             "",
             "## 如何理解安全指标",
             "",
