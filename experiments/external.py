@@ -36,18 +36,25 @@ def budget(panel):
     return int(train.estimate_hands.sum())
 
 
-def grow(S, trainer, folder, i, key, n, steps):
+def grow(S, trainer, folder, i, key, n, steps, method="nash"):
     path = folder / f"pair_{i:03}.json"
     if path.exists():
         rec = store.read(path)
+        if rec.get("method", "nash") != method:
+            raise ValueError("Different expansion method")
         if (rec["key"], rec["samples"], rec["steps"]) != (key, n, [steps] * 2):
             raise ValueError("Different checkpoint protocol")
         a, b = store.load_actors(folder, rec, rec["names"])
     else:
         start = time.perf_counter()
         x, y, _ = nash(S.M)
+        if method == "uniform":
+            x, y = np.full_like(x, 1 / len(x)), np.full_like(y, 1 / len(y))
         policies, used = [], []
+        diversity = []
         for side, pool, mix, role in [(0, S.Q, y, "row"), (1, S.P, x, "column")]:
+            if method == "anytime":
+                break
             active = np.flatnonzero(mix)
             actor, stats = train_br(
                 trainer.sim.game,
@@ -58,10 +65,14 @@ def grow(S, trainer, folder, i, key, n, steps):
                 stream(key, role, i),
                 trainer.cfg,
                 f"psro-{role}-{i}",
+                own_population=(S.P if side == 0 else S.Q) if method == "psd" else None,
                 rollout_factory=trainer.factory,
             )
             policies.append(actor)
             used.append(stats["actual_steps"])
+            diversity.append(stats["psd_mean_kl"])
+        if method == "anytime":
+            policies, used = anytime_pair(S, trainer, folder, i, key, steps)
         assert used == [steps] * 2
         a, b = policies
         row = trainer.row_table(S, a, stream(key, "matrix", i), n)
@@ -73,6 +84,8 @@ def grow(S, trainer, folder, i, key, n, steps):
         store.register(folder, registry, policies)
         rec = dict(
             key=key,
+            method=method,
+            psd_kl=diversity,
             names=[a.policy_id, b.policy_id],
             registry=registry,
             samples=n,
@@ -89,7 +102,52 @@ def grow(S, trainer, folder, i, key, n, steps):
     S.P.append(a)
     S.Q.append(b)
     S.p = np.r_[S.p, 0.0]
+    S.variance = np.pad(S.variance, ((0, 1), (0, 1)), constant_values=np.nan)
     return rec
+
+
+def anytime_pair(S, t, folder, i, key, steps):
+    """APSRO variant. Update both restricted mixtures against partial responses."""
+    logs = [np.zeros(len(S.P)), np.zeros(len(S.Q))]
+    if i:
+        previous = store.read(folder / f"weights_{i - 1:03}.json")
+        logs = [np.r_[v, np.mean(v)] for v in previous["logits"]]
+    states = [{}, {}]
+    used = [0, 0]
+    for part in range(4):
+        pair = []
+        for side, pool in enumerate((S.Q, S.P)):
+            z = logs[1 - side]
+            w = np.exp(z - z.max())
+            a, stats = train_br(
+                t.sim.game,
+                pool,
+                w / w.sum(),
+                side,
+                steps // 4,
+                stream(key, "anytime", i, part, side),
+                t.cfg,
+                f"any-{side}-{i}",
+                rollout_factory=t.factory,
+                continuation=states[side],
+            )
+            used[side] += stats["actual_steps"]
+            pair.append(a)
+
+        def payoff(a, b, j, side):
+            return t.sim.draw(
+                [a], [1.0], b, stream(key, "hedge", i, part, j, side), t.spec["pilot"]
+            ).mean()
+
+        rate = np.sqrt(2 * np.log(len(S.P)) / (1 + i * 4 + part))
+        logs[0] += rate * np.array(
+            [payoff(a, pair[1], j, 0) for j, a in enumerate(S.P)]
+        )
+        logs[1] -= rate * np.array(
+            [payoff(pair[0], b, j, 1) for j, b in enumerate(S.Q)]
+        )
+    json_file(folder / f"weights_{i:03}.json", dict(logits=[z.tolist() for z in logs]))
+    return pair, used
 
 
 def backbone(panel, smoke=False, read_only=False):

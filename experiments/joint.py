@@ -63,7 +63,11 @@ def challenge_weights(loss, eps=BUDGET):
     excess = np.maximum(loss - eps, 0)
     if not excess.any():
         return normalize(np.exp((loss - loss.max()) / 0.005))
-    return 0.7 * normalize(excess) + 0.2 * np.eye(len(loss))[loss.argmax()] + 0.1 / len(loss)
+    return (
+        0.7 * normalize(excess)
+        + 0.2 * np.eye(len(loss))[loss.argmax()]
+        + 0.1 / len(loss)
+    )
 
 
 def mixtures(M, R, p, eps=BUDGET):
@@ -82,7 +86,9 @@ class Pool:
     variance: np.ndarray
 
     def clone(self):
-        return Pool(self.P.copy(), self.Q.copy(), self.T, self.M, self.R, self.p, self.variance)
+        return Pool(
+            self.P.copy(), self.Q.copy(), self.T, self.M, self.R, self.p, self.variance
+        )
 
     def apply(self, folder, rec):
         (policy,) = store.load_actors(folder, rec, [rec["name"]])
@@ -106,7 +112,10 @@ class Expansion:
 
     def row_table(self, S, a, key, n):
         return np.array(
-            [self.sim.draw([a], [1.0], b, stream(key, i), n).mean() for i, b in enumerate(S.Q + S.T)]
+            [
+                self.sim.draw([a], [1.0], b, stream(key, i), n).mean()
+                for i, b in enumerate(S.Q + S.T)
+            ]
         )
 
     def row(self, S, mode, k, key, name):
@@ -121,7 +130,24 @@ class Expansion:
         records = []
 
         def segment(alpha, steps, seed, state):
-            weights = row_weights(mu, alpha, mode in ("uniform", "multi_uniform"), alpha[0] > 0)
+            weights = row_weights(
+                mu, alpha, mode in ("uniform", "multi_uniform"), alpha[0] > 0
+            )
+            allowed = np.arange(int(alpha[0] > 0), len(S.Q))
+            risk = weights[len(alpha) :]
+            raw = (alpha @ mu)[allowed]
+            if mode == "loss":
+                raw = np.maximum((S.p @ S.M - S.M[S.R[:, k].argmax()])[allowed], 0)
+                risk[allowed] = 0.5 * normalize(raw)
+            elif mode == "shuffle":
+                risk[allowed] = np.random.default_rng(stream(seed, "perm")).permutation(
+                    risk[allowed]
+                )
+            elif mode in ("target_only", "raw"):
+                risk[:] = 0
+                if mode == "raw":
+                    risk[allowed] = raw
+                weights = normalize(np.r_[alpha, risk])
             use = np.flatnonzero(weights)
             a, stats = train_br(
                 self.sim.game,
@@ -143,6 +169,8 @@ class Expansion:
                     steps=stats["actual_steps"],
                     key=seed,
                     target_fraction=float(counts[: len(S.T)].sum() / counts.sum()),
+                    raw_mass=float(raw.sum()),
+                    target_probability=float(weights[: len(alpha)].sum()),
                     risk_support=int(np.count_nonzero(weights[len(S.T) :])),
                     risk_weights=weights[len(S.T) :].tolist(),
                 )
@@ -156,8 +184,15 @@ class Expansion:
             candidates = [one, group]
             scores = []
             for i in range(3):
-                a = segment(candidates[i], short, key if i == 0 else stream(key, "pilot", i), states[i])
-                row = self.row_table(S, a, stream(key, "pilot-table"), self.spec["pilot"])
+                a = segment(
+                    candidates[i],
+                    short,
+                    key if i == 0 else stream(key, "pilot", i),
+                    states[i],
+                )
+                row = self.row_table(
+                    S, a, stream(key, "pilot-table"), self.spec["pilot"]
+                )
                 m, r = row[: len(S.Q)], row[len(S.Q) :]
                 if i == 0:
                     gaps = np.maximum(r + mu @ m - eta, 0)
@@ -167,11 +202,16 @@ class Expansion:
                 scores.append(float(((X * R.T).sum(1) - old).mean()))
             winner = int(np.argmax(scores))
             a = segment(
-                candidates[winner], self.steps - 3 * short, stream(key, "finish"), states[winner]
+                candidates[winner],
+                self.steps - 3 * short,
+                stream(key, "finish"),
+                states[winner],
             )
         else:
             scores, winner = [], None
-            a = segment(group if mode.startswith("multi") else one, self.steps, key, None)
+            a = segment(
+                group if mode.startswith("multi") else one, self.steps, key, None
+            )
         draws = [
             self.sim.draw([a], [1.0], b, stream(key, "row", i), self.samples)
             for i, b in enumerate(S.Q + S.T)
@@ -209,20 +249,46 @@ class Expansion:
     def challenge(self, S, mode, k, key, name):
         X = mixtures(S.M, S.R, S.p)
         active = np.flatnonzero(S.p + X.sum(0))
-        weights = np.eye(len(X))[k] if mode == "single" else np.ones(len(X)) / len(X)
+        weights = (
+            np.eye(len(X))[k]
+            if mode in ("single", "ordinary")
+            else np.ones(len(X)) / len(X)
+        )
         segments = []
         state = {}
         # Match the segmentation and monitoring data budget across the four arms.
         for i in range(4):
             segkey = stream(key, "round", i)
-            b, stats = self.response(S, weights @ X, self.steps // 4, segkey, name, state)
+            if mode == "ordinary":
+                mix = weights @ X
+                keep = np.flatnonzero(mix)
+                b, stats = train_br(
+                    self.sim.game,
+                    [S.P[j] for j in keep],
+                    mix[keep],
+                    1,
+                    self.steps // 4,
+                    segkey,
+                    self.cfg,
+                    name,
+                    rollout_factory=self.factory,
+                    continuation=state,
+                )
+            else:
+                b, stats = self.response(
+                    S, weights @ X, self.steps // 4, segkey, name, state
+                )
             log = dict(alpha=weights.tolist(), steps=stats["actual_steps"], key=segkey)
             segments.append(log)
             if i < 3:
                 col = np.array(
                     [
                         self.sim.draw(
-                            [S.P[j]], [1.0], b, stream(key, "probe", i, int(j)), self.spec["pilot"]
+                            [S.P[j]],
+                            [1.0],
+                            b,
+                            stream(key, "probe", i, int(j)),
+                            self.spec["pilot"],
                         ).mean()
                         for j in active
                     ]
@@ -262,7 +328,9 @@ class Expansion:
         path = folder / f"{block:03}_{role}.json"
         if mode == "hybrid":
             mode = "single" if block % 2 == 0 else "adaptive"
-        desc = dict(role=role, mode=mode, key=key, k=k, block=block, shape=list(S.M.shape))
+        desc = dict(
+            role=role, mode=mode, key=key, k=k, block=block, shape=list(S.M.shape)
+        )
         if not path.exists():
             name = f"{folder.name}-{key}-{role}"
             fn = self.row if role == "row" else self.challenge

@@ -12,6 +12,9 @@ from dace.experiment import json_file, lock, stream
 
 
 class ActionPolicy:
+    def batch_probs(self, obs, masks):
+        return np.stack([self.probs(o, m) for o, m in zip(obs, masks, strict=True)])
+
     def act(self, obs, mask, rng):
         return int(rng.choice(len(mask), p=self.probs(obs, mask)))
 
