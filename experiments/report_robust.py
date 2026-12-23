@@ -205,6 +205,37 @@ def make_report(root):
             f"- C 减{name}，收益差 {pair['gain']:+.6f}，审核退化差 {pair['risk']:+.6f}。"
             f"{len(costs)} 次配对中有 {pair['both']} 次 C 收益更高且审核退化更低。"
         )
+    if root.name != "smoke":
+        lines.extend(
+            [
+                "",
+                "## 审核退化接近时的比较（事后分析）",
+                "",
+                "这组补充比较从扫描结果中取相近的实测审核退化，未重训、未插值。0.35 是看过结果后选取的示例。各方法仅在总体均值上接近，单次配对内的风险可能不同。",
+                "",
+                "| 方法与参数 | 目标增量 | 审核退化 | 审核超限 | 完整博弈退化 |",
+                "|---|---:|---:|---:|---:|",
+            ]
+        )
+        grid = summary.set_index(["method", "param"])
+        for m, p in [("C", 0.025), ("RNR_pool", 0.35), ("RNR_tree", 0.35)]:
+            point = grid.loc[(m, p)]
+            lines.append(
+                f"| {LABELS[m]} {p:g} | {point.gain:.6f} | {point.risk:.6f} | {point.over:.2%} | {point.full_risk:.6f} |"
+            )
+        panel_grid = panels.set_index(["method", "param", "panel"]).sort_index()
+        a = panel_grid.loc["C", 0.025]
+        b = panel_grid.loc["RNR_pool", 0.35]
+        c = panel_grid.loc["RNR_tree", 0.35]
+        lines.extend(
+            [
+                "",
+                f"C 比种群 RNR 的平均审核退化高 {a.risk.mean() - b.risk.mean():.6f}，"
+                f"目标收益增量高 {a.gain.mean() / b.gain.mean() - 1:.2%}，{len(a)} 次配对中有 {int((a.gain > b.gain).sum())} 次收益更高。"
+                f"完整博弈 RNR 在 {int((c.gain > a.gain).sum())} 次配对中收益高于 C，且求解时额外使用完整博弈树。"
+                "完整博弈退化列显示，这几个点在全部可能对手上的风险并不相等。",
+            ]
+        )
     lines.extend(
         [
             "",
