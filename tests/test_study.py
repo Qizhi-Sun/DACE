@@ -1,12 +1,13 @@
 import numpy as np
 import pytest
+
 from dace.engine import Game, rule_policy
 from dace.lp import InfeasibleFrontier
-from experiments.study.run import jobs
-from experiments.study.setup import settings, SEEDS, DEV
 from experiments.study.offline import solve
-from experiments.study.report import inference
 from experiments.study.online import Swap
+from experiments.study.report import inference
+from experiments.study.run import jobs
+from experiments.study.setup import DEV, SEEDS, settings
 from experiments.study.train import PAIR
 
 
@@ -14,7 +15,7 @@ def test_study_dependencies_and_budget():
     cfg = settings(False)
     graph = jobs(cfg)
     assert cfg["games"] == ["leduc_poker"]
-    assert len(SEEDS) == 12 and not set(SEEDS).intersection(DEV)
+    assert SEEDS == (1101, 1102, 1103, 1104, 1105) and not set(SEEDS).intersection(DEV)
     assert len(set(PAIR.values())) == 4
     assert (cfg["warm"] + cfg["blocks"]) * 2 * cfg["steps"] == 30_200_000
     selection = ("select", 0, 0)
@@ -41,9 +42,32 @@ def test_external_floor_reports_infeasible():
 
 
 def test_paired_intervals_use_seed_differences():
-    out = inference(np.ones(12))
+    out = inference(np.ones(len(SEEDS)))
     assert out["lo"] == out["hi"] == 1
-    assert out["p"] == pytest.approx(2 / 4096)
+    assert out["p"] == pytest.approx(2 / 32)
+
+
+def test_psd_tensor_reduction_matches_per_candidate():
+    from types import SimpleNamespace
+
+    import torch
+
+    from dace.ppo import _psd
+
+    rng = np.random.default_rng(37)
+    members = rng.dirichlet([1.0, 2.0, 3.0], size=(12, 7))
+    hull = np.vstack([np.eye(7), rng.dirichlet(np.ones(7), size=6)])
+    current = rng.dirichlet(np.ones(3), size=12)
+    batch = SimpleNamespace(
+        actions=rng.integers(3, size=12),
+        episodes=[SimpleNamespace(indices=range(i, i + 3)) for i in range(0, 12, 3)],
+    )
+    args = (batch, range(7), hull, current, np.zeros((12, 2)), None)
+    expected = _psd(*args, members=members)
+    for device in ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]:
+        got = _psd(*args, members=members, accelerator=device)
+        for lhs, rhs in zip(got, expected, strict=True):
+            np.testing.assert_allclose(lhs, rhs, atol=1e-12, rtol=1e-12)
 
 
 def test_mirrored_first_player():

@@ -1,5 +1,7 @@
 """Paired E1--E3 training. No full-game solver or test-bank dependency."""
 
+import os
+
 from dace import checkpoints as store
 from dace.experiment import json_file, stream
 from experiments.external import grow
@@ -18,11 +20,16 @@ ROWS = ("single", "shuffle", "uniform", "loss", "target_only")
 COLS = ("single", "ordinary", "mean", "hybrid")
 
 
-def train(root, seed, trial, spec, read=False):
+def train(root, seed, trial, spec, read=False, online_only=False):
+    if online_only and not read:
+        raise ValueError("Online replay must use frozen checkpoints")
     path = root / f"s{seed}" / f"t{trial}" / "expansion"
     key = stream(seed, "study", trial)
     warm, t = initial(root, seed, spec)
     mirror, mt = initial(root, seed, spec, 1)
+    if not read and os.getenv("DACE_ACCELERATOR"):
+        t.cfg["psd_device"] = os.environ["DACE_ACCELERATOR"]
+        print("PSD device", t.cfg["psd_device"], flush=True)
     arms = ROWS + (("raw",) if seed in DEV or spec["smoke"] else ())
     sets = {"warm": warm, "mirror": mirror}
     sets.update({a: warm.clone() for a in [*PAIR, *EXT, *["row-" + m for m in arms]]})
@@ -40,15 +47,21 @@ def train(root, seed, trial, spec, read=False):
 
     for i, k in enumerate(order):
         for name, (row, col) in PAIR.items():
+            if online_only and name != "C":
+                continue
             step(name, sets[name], "row", row, i, k)
             step(name, sets[name], "column", col, i, k)
         step("mirror", mirror, "row", "single", i, k, mt)
         step("mirror", mirror, "column", "hybrid", i, k, mt)
         for name in EXT:
+            if online_only and name not in ("nash", "psd"):
+                continue
             if read and not (path / name / f"pair_{i:03}.json").exists():
                 raise FileNotFoundError(name)
             rec = grow(sets[name], t, path / name, i, key, t.samples, t.steps, name)
             ledger[name] = ledger.get(name, 0) + sum(rec["steps"])
+        if online_only:
+            continue
         if i % 17 == 0:
             for mode in ("shuffle", "uniform"):
                 step("pilot-" + mode, sets["row-single"].clone(), "row", mode, i, k)
@@ -56,6 +69,8 @@ def train(root, seed, trial, spec, read=False):
             step("row-" + mode, sets["row-" + mode], "row", mode, i, k)
         if not read:
             print("E1/E3", seed, trial, i + 1, k, flush=True)
+    if online_only:
+        return {k: sets[k] for k in ("C", "mirror", "nash", "psd")}, t, mt
     for source in ("row-single", "nash"):
         start = sets[source].clone()
         n = len(warm.Q)
@@ -90,8 +105,8 @@ def train(root, seed, trial, spec, read=False):
     return sets, t, mt
 
 
-def load_sets(root, seed, trial, spec):
-    return train(root, seed, trial, spec, True)
+def load_sets(root, seed, trial, spec, *, online_only=False):
+    return train(root, seed, trial, spec, read=True, online_only=online_only)
 
 
 def prefix(S, n):

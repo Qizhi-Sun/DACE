@@ -36,7 +36,13 @@ def execute(root, spec, name, seed, trial):
         elif name == "online":
             from .online import run
 
-            run(root, seed, trial, spec, load_sets(root, seed, trial, spec))
+            run(
+                root,
+                seed,
+                trial,
+                spec,
+                load_sets(root, seed, trial, spec, online_only=True),
+            )
         elif name in ("select", "report"):
             from .report import report, select
 
@@ -96,6 +102,8 @@ def runqueue(root, spec, workers, part):
         return (root / "receipts" / f"{keyname(j)}.json").exists()
 
     todo = [j for j in work if included(j) and not done(j)]
+    # Lock development parameters as soon as both development seeds are ready.
+    todo.sort(key=lambda j: j[0] != "select")
 
     def start(j):
         path = root / "logs" / keyname(j)
@@ -109,8 +117,16 @@ def runqueue(root, spec, workers, part):
         ]
         if spec["smoke"]:
             cmd.append("--smoke")
+        env = os.environ.copy()
+        cards = [x.strip() for x in env.get("DACE_GPUS", "").split(",") if x.strip()]
+        if cards and j[0] in ("expand", "online"):
+            idx = (j[1] * spec["repeats"] + j[2]) % len(cards)
+            env["CUDA_VISIBLE_DEVICES"] = cards[idx]
+            env["DACE_ACCELERATOR"] = "cuda:0"
         with path.with_suffix(".log").open("a", encoding="utf8") as log:
-            return subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT).returncode
+            return subprocess.run(
+                cmd, stdout=log, stderr=subprocess.STDOUT, env=env
+            ).returncode
 
     active = {}
     failed = []

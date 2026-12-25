@@ -40,7 +40,8 @@ def load_actors(run, snap, names):
     assets = {}
     for key in names:
         record = snap["registry"][key]
-        path = run / record["path"]
+        # Older Windows manifests contain relative paths with backslashes.
+        path = run / record["path"].replace("\\", "/")
         if file_hash(path) != record["sha256"]:
             raise ValueError(f"policy checksum differs for {path}")
         policy = load_policy(path)
@@ -91,7 +92,7 @@ def register(run, registry, policies):
         rel = Path("policies") / (fingerprint(key) + ".pt")
         (run / rel).parent.mkdir(parents=True, exist_ok=True)
         save_policy(policy, run / rel)
-        registry[key] = {"path": str(rel), "sha256": file_hash(run / rel)}
+        registry[key] = {"path": rel.as_posix(), "sha256": file_hash(run / rel)}
 
 
 def append_column(tables, registry, name, result, count):

@@ -15,7 +15,7 @@ from experiments.joint import Expansion, Pool
 
 ROOT = Path("outputs_study")
 DEV = (901, 902)
-SEEDS = tuple(range(1101, 1113))
+SEEDS = tuple(range(1101, 1106))
 
 
 def settings(smoke):

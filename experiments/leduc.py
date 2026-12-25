@@ -44,6 +44,17 @@ class LeducRollout(Rollout):
             raise ValueError("Only supports fixed-seat best responses to fixed opponents")
         self.sim = sampler
         self.cdfs = None
+        self.reference_table = None
+
+    def reference_rows(self, reference):
+        """Cache frozen PSD action probabilities for the sampled information states."""
+        n = len(self.sim.inputs[self.player])
+        if self.reference_table is None or len(self.reference_table) < n:
+            obs, masks = self.sim.inputs_for(np.arange(n), self.player)
+            self.reference_table = np.stack(
+                [p.batch_probs(obs, masks) for p in reference], axis=1
+            )
+        return self.reference_table[self.batch_ids]
 
     def collect(self, target, num_envs, final):
         sim = self.sim
@@ -102,7 +113,8 @@ class LeducRollout(Rollout):
             lens[n - 1] = np.concatenate(first_steps)[nxt]
             # The state for a truncated hand must itself be nonterminal.
             nodes[n - 1] = np.concatenate(decision_nodes)[nxt]
-        obs, masks = sim.inputs_for(infos[use], self.player)
+        self.batch_ids = infos[use]
+        obs, masks = sim.inputs_for(self.batch_ids, self.player)
         batch = Batch(
             obs=obs,
             masks=masks,

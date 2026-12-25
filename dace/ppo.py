@@ -148,13 +148,30 @@ class Rollout:
         return batch
 
 
-def _psd(batch, reference, hull, current, obs, masks):
+def _hull_distance(members, reaches, hull, current, weights, device):
+    """Evaluate all candidate mixtures together, preserving one winner per rollout."""
+    p, r, h, pi, w = [torch.as_tensor(a, dtype=torch.float64, device=device)
+                      for a in (members, reaches, hull, current, weights)]
+    # Each candidate is conditioned on the player's own action prefix.
+    denom = (r @ h.T).clamp_min(1e-300)
+    mass = (r[:, :, None] * p).transpose(1, 2).contiguous()
+    probs = (mass.flatten(0, 1) @ h.T).view(len(p), p.shape[2], len(h))
+    log_q = (probs / denom[:, None, :]).clamp_min(1e-30).log()
+    kl = (pi[:, :, None] * (pi.clamp_min(1e-30).log()[:, :, None] - log_q)).sum(1)
+    scores = (w @ kl) / w.sum()
+    i = scores.argmin()
+    return (log_q[:, :, i].cpu().numpy(), kl[:, i].cpu().numpy(),
+            weights / weights.mean(), float(scores[i]))
+
+
+def _psd(batch, reference, hull, current, obs, masks, *, members=None, accelerator=None):
     """Realization-equivalent candidate hull policies, Eq. (14) and Appendix C.
 
     A sampled convex combination of sequence-form vectors has state-specific
     mixture weights proportional to each member's own prefix reach.
     """
-    members = np.stack([_batch_probs(pi, obs, masks) for pi in reference], axis=1)  # time, member, action
+    if members is None:
+        members = np.stack([_batch_probs(pi, obs, masks) for pi in reference], axis=1)
     reaches = np.empty(members.shape[:2])
     episode_weights = np.zeros(len(obs))
     for e in batch.episodes:
@@ -163,6 +180,8 @@ def _psd(batch, reference, hull, current, obs, masks):
             reaches[idx] = np.exp(log_reach - np.max(log_reach))
             log_reach += np.log(members[idx, :, batch.actions[idx]].clip(1e-30))
             episode_weights[idx] = 1 / len(e.indices)
+    if accelerator:
+        return _hull_distance(members, reaches, hull, current, episode_weights, accelerator)
     # Candidate choice is shared across the rollout, never minimized per state.
     best_score, best_log_probs, best_kl = np.inf, None, None
     current_log = np.log(current.clip(1e-30))
@@ -283,7 +302,11 @@ def _train(game, opponents, probs, player, steps, seed, cfg, policy_id, own_popu
         obs, masks = np.stack(batch.obs), np.stack(batch.masks)
         if own_population:
             current = rollout.network(obs, masks)[0].astype(np.float64)
-            log_q, kl, episode_weights, score = _psd(batch, own_population, hull, current, obs, masks)
+            accel = cfg.get("psd_device")
+            table = (rollout.reference_rows(own_population)
+                     if accel and hasattr(rollout, "reference_rows") else None)
+            log_q, kl, episode_weights, score = _psd(
+                batch, own_population, hull, current, obs, masks, members=table, accelerator=accel)
             for episode in batch.episodes:
                 if episode.indices and episode.state.is_terminal():
                     batch.rewards[episode.indices[-1]] += weight * np.mean(kl[episode.indices])

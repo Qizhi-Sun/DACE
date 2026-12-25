@@ -1,5 +1,7 @@
 """On-policy deployment. No test identities, future cards or exact payoff oracle for the player."""
 
+import os
+
 import numpy as np
 import pandas as pd
 import torch
@@ -27,12 +29,15 @@ class Swap:
 
 def models_for(folder, S, t, key, seed):
     game = t.sim.game
+    # Bank generation retains the common CPU configuration and seed lineage.
+    cfg = dict(t.cfg, device=os.environ.get("DACE_ACCELERATOR", t.cfg["device"]))
+    print("history", folder.name, cfg["device"], flush=True)
     if (folder / "context.pt").exists():
-        return load_context(game, S.P, t.cfg, folder)
+        return load_context(game, S.P, cfg, folder)
     train, val = [
         banks.build_bank(game, t.cfg, seed, split)[0] for split in ("train", "val")
     ]
-    return train_context(game, S.P, S.M, train, val, t.cfg, key, folder)
+    return train_context(game, S.P, S.M, train, val, cfg, key, folder)
 
 
 def softmax(z):
