@@ -84,8 +84,9 @@ def keyname(job):
     return "%s_%s_%s" % job
 
 
-def runqueue(root, spec, workers, part):
-    work = jobs(spec)
+def runqueue(root, spec, workers, part, *, graph=None, module="experiments.study.run",
+             gpu_jobs=("expand", "online")):
+    work = jobs(spec) if graph is None else graph
     first = {"warm", "mirror", "sp"}
 
     def included(j):
@@ -111,7 +112,7 @@ def runqueue(root, spec, workers, part):
             sys.executable,
             "-u",
             "-m",
-            "experiments.study.run",
+            module,
             "--job",
             *map(str, j),
         ]
@@ -119,7 +120,7 @@ def runqueue(root, spec, workers, part):
             cmd.append("--smoke")
         env = os.environ.copy()
         cards = [x.strip() for x in env.get("DACE_GPUS", "").split(",") if x.strip()]
-        if cards and j[0] in ("expand", "online"):
+        if cards and j[0] in gpu_jobs:
             idx = (j[1] * spec["repeats"] + j[2]) % len(cards)
             env["CUDA_VISIBLE_DEVICES"] = cards[idx]
             env["DACE_ACCELERATOR"] = "cuda:0"
