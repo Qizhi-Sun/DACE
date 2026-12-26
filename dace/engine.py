@@ -106,8 +106,17 @@ class Policy:
         self.weights = {key: np.array(value, dtype=np.float32, copy=True) for key, value in (weights or {}).items()}
         for weight in self.weights.values():
             weight.flags.writeable = False
+        if kind == "lookup":
+            self.rows = {x.tobytes(): y for x, y in zip(self.weights["states"], self.weights["actions"], strict=True)}
+            if len(self.rows) != len(self.weights["states"]):
+                raise ValueError("Ambiguous information state")
 
     def batch_probs(self, obs, mask):
+        if self.kind == "lookup":
+            states = np.asarray(obs, dtype=np.float32).reshape(-1, self.obs_dim)
+            rows = [self.rows.get(x.tobytes(), np.ones(self.n_actions)) for x in states]
+            probs = np.asarray(rows, dtype=float).reshape(mask.shape) * mask
+            return probs / probs.sum(axis=-1, keepdims=True)
         if self.kind == "uniform":
             return mask / mask.sum(axis=-1, keepdims=True)
         if self.kind == "rule":
@@ -159,7 +168,7 @@ def save_policy(policy, path):
 def load_policy(path):
     with np.load(path, allow_pickle=False) as data:
         meta = json.loads(str(data["meta"]))
-        if meta["version"] != 1 or meta["kind"] not in {"uniform", "rule", "mlp"}:
+        if meta["version"] != 1 or meta["kind"] not in {"uniform", "rule", "mlp", "lookup"}:
             raise ValueError("Unsupported policy checkpoint")
         from types import SimpleNamespace
         spec = SimpleNamespace(name=meta["game_name"], obs_dim=meta["obs_dim"], n_actions=meta["n_actions"],

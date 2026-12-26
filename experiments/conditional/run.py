@@ -1,6 +1,7 @@
 """Fixed protocol and resumable job graph for the conditional opponent study."""
 
 import argparse
+from contextlib import ExitStack
 from pathlib import Path
 
 from dace.experiment import json_file, lock, locked_config
@@ -89,7 +90,11 @@ def main():
                 execute(root, spec, *j)
                 json_file(path, dict(job=j, complete=True))
     else:
-        with lock(root / ".queue.lock"):
+        with ExitStack() as locks:
+            if args.part != "study":
+                locks.enter_context(lock(root / ".queue.lock"))
+            if args.part != "prepare":
+                locks.enter_context(lock(root / ".study.lock"))
             runqueue(
                 root,
                 spec,

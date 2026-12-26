@@ -1,0 +1,188 @@
+"""Paired population growth with reusable block checkpoints."""
+
+import os
+import numpy as np
+
+from dace.experiment import json_file, stream
+from dace.ppo import train_br
+from experiments.external import grow
+from experiments.fixed_share import target_order
+from experiments.joint import Expansion, normalize
+from experiments.study.setup import initial
+from experiments.study.train import EXT, PAIR
+from .sampling import Samples
+from .solver import RiskLP, refine
+
+
+def allocate(mu, nu, mode, key):
+    """Shuffle and uniform controls keep both risk masses and the target mass."""
+    rng = np.random.default_rng(key)
+
+    def redistribute(v):
+        if mode == "shuffle":
+            return rng.permutation(v)
+        if mode == "equal":
+            return np.full(len(v), v.mean())
+        return v
+
+    return normalize(np.r_[1.0, redistribute(mu), redistribute(nu)])
+
+
+def schedule(order, history, spec):
+    i = len(history)
+    if i < spec["final_round"] + spec["coverage_quota"]:
+        return order[i]
+    # Allocate remaining slots using past all-target marginal improvements.
+    # Divide by the number of final-round repeats to prevent monopolization.
+    score = []
+    for k in range(17):
+        gains = [max(0, np.mean(r["delta"])) for r in history if r["k"] == k]
+        repeats = sum(r["k"] == k for r in history[spec["final_round"] :])
+        score.append((np.mean(gains[-2:]) if gains else 0) / (1 + repeats))
+    return int(np.argmax(score)) if max(score) > 0 else order[i]
+
+
+class Guided(Expansion):
+    def row(self, S, mode, k, key, name):
+        batch = Samples(self.sim.game, self.spec["hands"], stream(key, "explore"))
+        model, (_, mu, nu, old), plans = refine(S, batch, self.spec)
+        rivals = [S.T[k], *S.Q] + [
+            batch.sides[1].actor(self.sim.game, y, f"{name}-b{j}")
+            for j, y in enumerate(plans)
+        ]
+        weights = allocate(mu[k], nu[k], mode, stream(key, "perm"))
+        records = []
+
+        def learn(probs, steps, seed, state):
+            active = np.flatnonzero(probs)
+            a, stats = train_br(
+                self.sim.game,
+                [rivals[j] for j in active],
+                probs[active],
+                0,
+                steps,
+                seed,
+                self.cfg,
+                name,
+                rollout_factory=self.factory,
+                continuation=state,
+            )
+            records.append(
+                dict(
+                    steps=stats["actual_steps"],
+                    key=seed,
+                    target=float(probs[0]),
+                    stitched=float(probs[1 + len(S.Q) :].sum()),
+                )
+            )
+            return a
+
+        base_extra = np.stack(plans) @ (
+            batch.estimate.T @ (S.p @ batch.sides[0].plans(S.P))
+        )
+
+        def improvements(row, extra):
+            q = len(S.Q)
+            loss = np.column_stack([model.loss, S.p @ S.M - row[:q]])
+            added = np.column_stack([model.extra, base_extra - extra])
+            updated = RiskLP(loss, self.spec["risk"], added, self.spec["beta"])
+            return updated.batch(np.vstack([S.R, row[q:]]))[3] - old
+
+        pilot_scores = []
+        if (
+            mode == "adaptive"
+            and len(S.P) >= 1 + self.spec["warm"] + self.spec["final_round"]
+        ):
+            # Keep one pure specialist and one priced response in contention.
+            states = [{}, {}]
+            candidates = [np.eye(1, len(weights))[0], weights]
+            n = self.steps // 5
+            for j, probs in enumerate(candidates):
+                a = learn(probs, n, stream(key, "pilot", j), states[j])
+                row = self.row_table(S, a, stream(key, "probe"), self.spec["pilot"])
+                extra = np.stack(plans) @ (
+                    batch.estimate.T @ batch.sides[0].plans([a])[0]
+                )
+                pilot_scores.append(float(improvements(row, extra).mean()))
+            best = int(np.argmax(pilot_scores))
+            actor = learn(
+                candidates[best],
+                self.steps - 2 * n,
+                stream(key, "finish"),
+                states[best],
+            )
+        else:
+            actor = learn(weights, self.steps, key, None)
+        if mode == "switch":
+            own, other = batch.sides
+            head = own.plans([actor])[0]
+            choices = np.vstack([own.plans(S.P), head])
+            enemy = weights @ np.vstack([other.plans([S.T[k], *S.Q]), np.stack(plans)])
+            plan = own.combine(choices, (batch.search @ enemy)[None, :], head=head)[0]
+            actor = own.actor(self.sim.game, plan, name)
+
+        draws = [
+            self.sim.draw([actor], [1.0], b, stream(key, "row", i), self.samples)
+            for i, b in enumerate(S.Q + S.T)
+        ]
+        row = np.array([v.mean() for v in draws])
+        extra = np.stack(plans) @ (batch.estimate.T @ batch.sides[0].plans([actor])[0])
+        return actor, dict(
+            m=row[: len(S.Q)].tolist(),
+            r=row[len(S.Q) :].tolist(),
+            variance=[float(v.var(ddof=1) / len(v)) for v in draws[: len(S.Q)]],
+            segments=records,
+            delta=improvements(row, extra).tolist(),
+            dual_original=float(mu[k].sum()),
+            dual_added=float(nu[k].sum()),
+            pilot_scores=pilot_scores,
+            extra_hands=2 * self.spec["hands"]
+            + len(pilot_scores) * len(draws) * self.spec["pilot"],
+        )
+
+
+def train(root, spec, name, seed, trial, *, read=False, initial_state=None):
+    S, t = initial_state or initial(root, seed, spec)
+    S = S.clone()
+    if os.getenv("DACE_ACCELERATOR"):
+        t.cfg["psd_device"] = os.environ["DACE_ACCELERATOR"]
+    guided = Guided(t.sim, t.cfg, spec)
+    path = root / f"s{seed}" / f"t{trial}" / "expansion" / name
+    key = stream(seed, "study", trial)
+    history = []
+    steps = 0
+    order = target_order(key, 3)[: spec["blocks"]]
+    for i, k in enumerate(order):
+        if name in EXT:
+            if read and not (path / f"pair_{i:03}.json").exists():
+                raise FileNotFoundError(path)
+            rec = grow(S, t, path, i, key, t.samples, t.steps, name)
+            steps += sum(rec["steps"])
+        else:
+            if name == "adaptive":
+                k = schedule(order, history, spec)
+            row, col = PAIR.get(name, (name, "hybrid"))
+            for role, mode in (("row", row), ("column", col)):
+                if read and not (path / f"{i:03}_{role}.json").exists():
+                    raise FileNotFoundError(path)
+                trainer = guided if role == "row" and name not in PAIR else t
+                rec = trainer.step(S, path, i, k, role, mode, stream(key, role, i))
+                if role == "row":
+                    history.append(rec)
+                steps += sum(s["steps"] for s in rec["segments"])
+        if not read:
+            print(name, seed, trial, i + 1, steps, len(S.P), len(S.Q), flush=True)
+    if steps != spec["blocks"] * 2 * spec["steps"]:
+        raise ArithmeticError("Unequal expansion budget")
+    if not read:
+        json_file(
+            path / "summary.json",
+            dict(
+                steps=steps,
+                total=steps + 2 * spec["warm"] * t.steps,
+                targets=[r["k"] for r in history],
+                rows=len(S.P),
+                columns=len(S.Q),
+            ),
+        )
+    return S

@@ -60,12 +60,14 @@ def match(
     mix=None,
     attack=None,
     fit=False,
+    solver=None,
 ):
     sim = t.sim
     sim.cache = [None, None]
     rng = np.random.default_rng(stream(seed, "actor"))
     alt = np.random.default_rng(stream(seed, "opponent"))
-    solver = PayoffLP((S.p @ S.M - S.M).T, 0.025)
+    if solver is None:
+        solver = PayoffLP((S.p @ S.M - S.M).T, 0.025)
     states = [m.initial(count) for m in models]
     live = mode in ("lp", "argmax", "specialist")
     static = solver.solve(S.R.mean(1)) if mode in ("static", "same-start") else S.p
