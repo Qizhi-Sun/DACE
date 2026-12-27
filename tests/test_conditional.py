@@ -69,3 +69,78 @@ def test_switch_information_and_persistence(tmp_path: Path):
             ("private", "whole"),
         ]:
             assert (scores[a] + 1e-7 >= scores[b]).all()
+
+
+def test_switch_matching_and_shuffle():
+    from experiments.conditional.ablation import jobs as followup
+
+    graph = followup(protocol())
+    assert len(graph) == 42
+    assert graph["evaluate", 1203, 1] == [
+        ("switch_equal", 1203, 1),
+        ("switch_shuffle", 1203, 1),
+    ]
+    assert len(graph["primary", 0, 0]) == 10
+    assert len(graph["report", 0, 0]) == 11
+    assert not any(j[0] in ("switch", "warm") for j in graph)
+    # Current LP implies 0.8 and 0.2. Match the reference's 1 and 0.5 instead.
+    mu, nu = np.array([0.6, 0.0, 0.2]), np.array([0, 0, 0.2, 0.0])
+    args = (123, (1.0, 0.5))
+    equal = allocate(mu, nu, "equal", *args)
+    np.testing.assert_allclose(equal, [0.4] + [0.4 / 3] * 3 + [0.05] * 4)
+    shuffled = allocate(mu, nu, "shuffle", *args)
+    np.testing.assert_allclose(np.sort(shuffled[1:4]), [0, 0.1, 0.3])
+    np.testing.assert_allclose(np.sort(shuffled[4:]), [0, 0, 0, 0.2])
+    assert not np.allclose(shuffled, allocate(mu, nu, "dual", *args))
+    np.testing.assert_array_equal(shuffled, allocate(mu, nu, "shuffle", *args))
+    fallback = allocate(mu * 0, nu, "shuffle", *args)
+    np.testing.assert_allclose(fallback[1:4], np.full(3, 0.4 / 3))
+    none = allocate(mu, nu, "equal", 0, (0, 0))
+    np.testing.assert_allclose(none, [1] + [0] * 7)
+
+
+def test_unknown_retries_once_without_changing_lp():
+    from unittest.mock import Mock
+
+    lp = RiskLP(np.array([[0.0, 0.02]]), 0.025, np.empty((0, 2)), 0.5)
+    h = lp.model.h
+    proxy = lp.model.h = Mock(wraps=h)
+    unknown = type(lp.model.optimal).kUnknown
+    proxy.getModelStatus.side_effect = [unknown, lp.model.optimal]
+    np.testing.assert_allclose(lp.solve(np.array([0.0, 1.0])), [0, 1])
+    proxy.clearSolver.assert_called_once()
+    assert proxy.run.call_count == 2
+    proxy.getModelStatus.side_effect = lambda: unknown
+    with pytest.raises(RuntimeError, match="Unknown"):
+        lp.solve(np.array([0.0, 1.0]))
+    assert proxy.run.call_count == 4
+
+
+def test_switch_training_reference(tmp_path):
+    from unittest.mock import Mock
+    from dace.experiment import json_file
+    from experiments.conditional.expand import Guided
+
+    trainer = Guided(Mock(), {}, protocol(), tmp_path)
+    json_file(
+        tmp_path / "000_row.json",
+        dict(
+            key=123,
+            k=7,
+            mode="switch",
+            dual_original=1.0,
+            dual_added=0.5,
+            segments=[dict(target=0.4, stitched=0.2)],
+        ),
+    )
+    mu, nu = np.array([0.0, 0.0]), np.array([0.0, 0.1, 0.3])
+    weights, record = trainer.training_weights(101, "switch_shuffle", 7, 123, mu, nu)
+    assert record["uniform_fallback"]
+    np.testing.assert_allclose(weights[:3], [0.4, 0.2, 0.2])
+    np.testing.assert_allclose(np.sort(weights[3:]), [0, 0.05, 0.15])
+    with pytest.raises(ValueError, match="Unpaired"):
+        trainer.training_weights(101, "switch_shuffle", 6, 123, mu, nu)
+    np.testing.assert_allclose(
+        trainer.training_weights(101, "switch", 7, 123, mu, nu)[0],
+        np.r_[1, mu, nu] / 1.4,
+    )

@@ -1,5 +1,7 @@
 """Freeze sampled decisions first. Only the scoring pass sees exact returns."""
 
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 from dace import banks, checkpoints as ck
@@ -26,7 +28,7 @@ def freeze(root, spec, seed, trial, warm, t, folder):
     table = offline.sample(folder, t, key)
     frozen = {}
     missing = []
-    for arm in (*ARMS, "sp-lp"):
+    for arm in spec.get("controls", (*ARMS, "sp-lp")):
         ref = None
         if arm == "sp-lp":
             S = warm.clone()
@@ -135,10 +137,11 @@ def probes(folder, S, t, mixes, seed, trial):
 
 def evaluate(root, spec, seed, trial):
     folder = root / f"s{seed}" / f"t{trial}"
-    warm, t = setup.initial(root, seed, spec)
+    warm, t = setup.initial(Path(spec.get("source", root)), seed, spec)
     frozen = freeze(root, spec, seed, trial, warm, t, folder)
-    C = train(root, spec, "C", seed, trial, read=True, initial_state=(warm, t))
-    probes(folder, C, t, frozen["C", "basic", spec["risk"]], seed, trial)
+    if "controls" not in spec:
+        C = train(root, spec, "C", seed, trial, read=True, initial_state=(warm, t))
+        probes(folder, C, t, frozen["C", "basic", spec["risk"]], seed, trial)
     form = LeducForm(t.sim.game)
     base = warm.p @ form.plans(0, warm.P)
     targets = form.plans(1, warm.T)
@@ -182,7 +185,7 @@ def evaluate(root, spec, seed, trial):
                 )
             )
 
-    for arm in (*ARMS, "sp-lp"):
+    for arm in spec.get("controls", (*ARMS, "sp-lp")):
         if arm == "sp-lp":
             own = form.plans(0, setup.snapshots(folder / "selfplay", t.sim.game, spec))
             score("sp", "native", 0, np.tile(own[-1], (len(targets), 1)))
@@ -196,20 +199,20 @@ def evaluate(root, spec, seed, trial):
         for (method, mode, param), X in frozen.items():
             if method == arm:
                 score(method, mode, param, X @ own)
-    for p in RNR:
+    for p in () if "controls" in spec else RNR:
         score("tree-rnr", "tree", p, np.stack([form.rnr(y, p) for y in targets]))
     csv(folder / "scores.csv", pd.DataFrame(rows))
 
 
 def online(root, spec, seed, trial):
     folder = root / f"s{seed}" / f"t{trial}"
-    warm, t = setup.initial(root, seed, spec)
+    warm, t = setup.initial(Path(spec.get("source", root)), seed, spec)
     key = stream(seed, "conditional-online", trial)
     templates, rivals = banks.build_bank(t.sim.game, t.cfg, seed, "test")
     count = spec["eval_matches"]
     games = [g for g in templates for _ in range(count)]
     horizon = 4 if spec["smoke"] else 64
-    for arm in ONLINE:
+    for arm in spec.get("controls", ONLINE):
         dst = folder / "online" / arm
         dst.mkdir(exist_ok=True, parents=True)
         if (dst / "results.csv").exists():

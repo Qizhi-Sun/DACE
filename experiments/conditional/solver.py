@@ -34,6 +34,12 @@ class RiskLP:
         m = self.model
         m.h.changeColsCost(self.n, m.ids, -np.asarray(c))
         m.h.run()
+        if m.h.getModelStatus() == type(m.optimal).kUnknown:
+            # A reused simplex basis can fail numerically across online solves.
+            # Discard only solver state and retry the identical LP once.
+            print("HiGHS Unknown: retrying without the previous basis", flush=True)
+            m.h.clearSolver()
+            m.h.run()
         if m.h.getModelStatus() != m.optimal:
             raise RuntimeError(m.h.modelStatusToString(m.h.getModelStatus()))
         sol = m.h.getSolution()

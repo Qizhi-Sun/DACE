@@ -1,8 +1,10 @@
 """Paired population growth with reusable block checkpoints."""
 
 import os
+from pathlib import Path
 import numpy as np
 
+from dace.checkpoints import read
 from dace.experiment import json_file, stream
 from dace.ppo import train_br
 from experiments.external import grow
@@ -14,18 +16,26 @@ from .sampling import Samples
 from .solver import RiskLP, refine
 
 
-def allocate(mu, nu, mode, key):
+SWITCH_CONTROLS = ("switch_equal", "switch_shuffle")
+
+
+def allocate(mu, nu, mode, key, masses=None):
     """Shuffle and uniform controls keep both risk masses and the target mass."""
     rng = np.random.default_rng(key)
 
-    def redistribute(v):
+    def redistribute(v, mass):
+        # Different populations can have different numbers of active constraints.
+        # With no local signal, normalize() supplies a uniform distribution.
+        if mass is not None:
+            v = normalize(v) * mass
         if mode == "shuffle":
             return rng.permutation(v)
         if mode == "equal":
             return np.full(len(v), v.mean())
         return v
 
-    return normalize(np.r_[1.0, redistribute(mu), redistribute(nu)])
+    old, added = masses if masses is not None else (None, None)
+    return normalize(np.r_[1.0, redistribute(mu, old), redistribute(nu, added)])
 
 
 def schedule(order, history, spec):
@@ -43,6 +53,42 @@ def schedule(order, history, spec):
 
 
 class Guided(Expansion):
+    def __init__(self, sim, cfg, spec, reference=None):
+        super().__init__(sim, cfg, spec)
+        self.reference = reference
+
+    def training_weights(self, n, mode, k, key, mu, nu):
+        masses = None
+        audit = {}
+        if mode in SWITCH_CONTROLS:
+            block = n - self.spec["warm"] - 1
+            ref = read(self.reference / f"{block:03}_row.json")
+            if (ref["key"], ref["k"], ref["mode"]) != (key, k, "switch"):
+                raise ValueError("Unpaired Switch block")
+            masses = (ref["dual_original"], ref["dual_added"])
+        weights = allocate(
+            mu, nu, mode.removeprefix("switch_"), stream(key, "perm"), masses
+        )
+        if masses is not None:
+            ref_segment = ref["segments"][0]
+            if not np.allclose(
+                [weights[0], weights[1 + len(mu) :].sum()],
+                [ref_segment["target"], ref_segment["stitched"]],
+                atol=1e-10,
+                rtol=0,
+            ):
+                raise ArithmeticError("Switch group mass mismatch")
+            audit = dict(
+                weights=weights.tolist(),
+                original_mu=mu.tolist(),
+                original_nu=nu.tolist(),
+                uniform_fallback=mode == "switch_shuffle"
+                and any(
+                    mass > 1e-10 and not v.any() for v, mass in zip((mu, nu), masses)
+                ),
+            )
+        return weights, audit
+
     def row(self, S, mode, k, key, name):
         batch = Samples(self.sim.game, self.spec["hands"], stream(key, "explore"))
         model, (_, mu, nu, old), plans = refine(S, batch, self.spec)
@@ -50,7 +96,7 @@ class Guided(Expansion):
             batch.sides[1].actor(self.sim.game, y, f"{name}-b{j}")
             for j, y in enumerate(plans)
         ]
-        weights = allocate(mu[k], nu[k], mode, stream(key, "perm"))
+        weights, audit = self.training_weights(len(S.P), mode, k, key, mu[k], nu[k])
         records = []
 
         def learn(probs, steps, seed, state):
@@ -113,7 +159,7 @@ class Guided(Expansion):
             )
         else:
             actor = learn(weights, self.steps, key, None)
-        if mode == "switch":
+        if mode == "switch" or mode in SWITCH_CONTROLS:
             own, other = batch.sides
             head = own.plans([actor])[0]
             choices = np.vstack([own.plans(S.P), head])
@@ -138,15 +184,18 @@ class Guided(Expansion):
             pilot_scores=pilot_scores,
             extra_hands=2 * self.spec["hands"]
             + len(pilot_scores) * len(draws) * self.spec["pilot"],
+            **audit,
         )
 
 
 def train(root, spec, name, seed, trial, *, read=False, initial_state=None):
-    S, t = initial_state or initial(root, seed, spec)
+    source = Path(spec.get("source", root))
+    S, t = initial_state or initial(source, seed, spec)
     S = S.clone()
     if os.getenv("DACE_ACCELERATOR"):
         t.cfg["psd_device"] = os.environ["DACE_ACCELERATOR"]
-    guided = Guided(t.sim, t.cfg, spec)
+    reference = source / f"s{seed}" / f"t{trial}" / "expansion" / "switch"
+    guided = Guided(t.sim, t.cfg, spec, reference)
     path = root / f"s{seed}" / f"t{trial}" / "expansion" / name
     key = stream(seed, "study", trial)
     history = []

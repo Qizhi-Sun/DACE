@@ -63,19 +63,19 @@ def execute(root, spec, name, seed, trial):
         getattr(evaluate, name)(root, spec, seed, trial)
 
 
-def main():
+def arguments():
     ap = argparse.ArgumentParser()
     ap.add_argument("--smoke", action="store_true")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--job", nargs=3)
     ap.add_argument("--part", choices=("all", "prepare", "study"), default="all")
-    args = ap.parse_args()
-    spec = protocol(args.smoke)
-    root = ROOT / ("smoke" if args.smoke else "long")
+    return ap.parse_args()
+
+
+def dispatch(args, root, spec, graph, worker, module):
     (root / "logs").mkdir(parents=True, exist_ok=True)
     with lock(root / ".config.lock"):
         locked_config(root, spec)
-    graph = jobs(spec)
     if args.job:
         name, s, t = args.job
         j = (name, int(s), int(t))
@@ -87,7 +87,7 @@ def main():
                     for p in graph[j]
                 ):
                     raise RuntimeError("Missing dependency")
-                execute(root, spec, *j)
+                worker(root, spec, *j)
                 json_file(path, dict(job=j, complete=True))
     else:
         with ExitStack() as locks:
@@ -101,9 +101,16 @@ def main():
                 args.workers,
                 args.part,
                 graph=graph,
-                module="experiments.conditional.run",
+                module=module,
                 gpu_jobs=("psd", "online"),
             )
+
+
+def main():
+    args = arguments()
+    spec = protocol(args.smoke)
+    root = ROOT / ("smoke" if args.smoke else "long")
+    dispatch(args, root, spec, jobs(spec), execute, "experiments.conditional.run")
 
 
 if __name__ == "__main__":
