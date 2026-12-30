@@ -14,6 +14,7 @@ from experiments.study.setup import initial
 from experiments.study.train import EXT, PAIR
 from .sampling import Samples
 from .solver import RiskLP, refine
+from . import pricing
 
 
 SWITCH_CONTROLS = ("switch_equal", "switch_shuffle")
@@ -74,8 +75,12 @@ def allocate(mu, nu, mode, key, masses=None):
 def prior_weights(model, rewards, prior, smooth, budget=None):
     """Price one uncertain target, preserving each risk class's total mass."""
     prior = np.asarray(prior, dtype=float)
-    if (prior.shape != (rewards.shape[1],) or not np.isfinite(prior).all()
-            or np.any(prior < 0) or not np.isclose(prior.sum(), 1, atol=1e-10, rtol=0)):
+    if (
+        prior.shape != (rewards.shape[1],)
+        or not np.isfinite(prior).all()
+        or np.any(prior < 0)
+        or not np.isclose(prior.sum(), 1, atol=1e-10, rtol=0)
+    ):
         raise ValueError("Invalid target probabilities")
     if not 0 <= smooth <= 1:
         raise ValueError("Smoothing must be in [0,1]")
@@ -171,7 +176,15 @@ class Guided(Expansion):
     def row(self, S, mode, k, key, name, *, prior=None, smooth=0.0, budget=None):
         batch = Samples(self.sim.game, self.spec["hands"], stream(key, "explore"))
         model, (_, mu, nu, old), plans = refine(S, batch, self.spec)
-        if prior is None:
+        priced = mode in self.spec.get("pricing_rules", ())
+        if priced:
+            targets = S.T
+            sweep = (len(S.P) - 1 - self.spec["warm"]) // len(S.T)
+            ix = pricing.focal(len(S.T), k, sweep)
+            q = pricing.contexts(len(S.T))[0][ix]
+            weights = pricing.broad(q, len(S.Q), len(plans))
+            audit = {}
+        elif prior is None:
             targets = [S.T[k]]
             weights, audit = self.training_weights(len(S.P), mode, k, key, mu[k], nu[k])
             dual_long, dual_extra = mu[k], nu[k]
@@ -181,9 +194,14 @@ class Guided(Expansion):
             targets = S.T
             weights = prior_weights(model, S.R, prior, smooth, budget)
             dual_long, dual_extra = model.mu, model.nu
-            audit = dict(weights=weights.tolist(), prior=list(map(float, prior)),
-                         smooth=smooth, budget=budget, original_mu=dual_long.tolist(),
-                         original_nu=dual_extra.tolist())
+            audit = dict(
+                weights=weights.tolist(),
+                prior=list(map(float, prior)),
+                smooth=smooth,
+                budget=budget,
+                original_mu=dual_long.tolist(),
+                original_nu=dual_extra.tolist(),
+            )
         rivals = [*targets, *S.Q] + [
             batch.sides[1].actor(self.sim.game, y, f"{name}-b{j}")
             for j, y in enumerate(plans)
@@ -204,16 +222,21 @@ class Guided(Expansion):
                 rollout_factory=self.factory,
                 continuation=state,
             )
-            if "switch_design" in self.spec:
+            segment = {}
+            if "switch_design" in self.spec or priced:
                 counts = np.zeros(len(probs), dtype=int)
                 counts[active] = stats["opponent_counts"]
-                audit["opponent_counts"] = counts.tolist()
+                if priced:
+                    segment = dict(probs=probs.tolist(), counts=counts.tolist())
+                else:
+                    audit["opponent_counts"] = counts.tolist()
             records.append(
                 dict(
                     steps=stats["actual_steps"],
                     key=seed,
-                    target=float(probs[:len(targets)].sum()),
+                    target=float(probs[: len(targets)].sum()),
                     stitched=float(probs[len(targets) + len(S.Q) :].sum()),
+                    **segment,
                 )
             )
             return a
@@ -222,15 +245,42 @@ class Guided(Expansion):
             batch.estimate.T @ (S.p @ batch.sides[0].plans(S.P))
         )
 
-        def improvements(row, extra):
+        def extended(row, extra):
             q = len(S.Q)
             loss = np.column_stack([model.loss, S.p @ S.M - row[:q]])
             added = np.column_stack([model.extra, base_extra - extra])
             updated = RiskLP(loss, self.spec["risk"], added, self.spec["beta"])
-            return updated.batch(np.vstack([S.R, row[q:]]))[3] - old
+            return updated, np.vstack([S.R, row[q:]])
+
+        def improvements(row, extra):
+            updated, rewards = extended(row, extra)
+            return updated.batch(rewards)[3] - old
+
+        def combine(actor, probs):
+            own, other = batch.sides
+            head = own.plans([actor])[0]
+            choices = np.vstack([own.plans(S.P), head])
+            enemy = probs @ np.vstack([other.plans([*targets, *S.Q]), np.stack(plans)])
+            plan = own.combine(choices, (batch.search @ enemy)[None, :], head=head)[0]
+            return own.actor(self.sim.game, plan, name)
 
         pilot_scores = []
-        if (
+        if priced:
+            state = {}
+            n = self.steps // 2
+            pilot = combine(learn(weights, n, key, state), weights)
+            row = self.row_table(S, pilot, stream(key, "probe"), self.samples)
+            extra = np.stack(plans) @ (
+                batch.estimate.T @ batch.sides[0].plans([pilot])[0]
+            )
+            temporary, new_R = extended(row, extra)
+            weights, audit = pricing.price(mode, key, ix, model, temporary, S.R, new_R)
+            dual_long, dual_extra = (
+                np.array(audit["original_mu"]),
+                np.array(audit["original_nu"]),
+            )
+            actor = learn(weights, self.steps - n, stream(key, "finish"), state)
+        elif (
             mode == "adaptive"
             and len(S.P) >= 1 + self.spec["warm"] + self.spec["final_round"]
         ):
@@ -255,16 +305,14 @@ class Guided(Expansion):
         else:
             actor = learn(weights, self.steps, key, None)
         if (
-            mode == "switch"
+            priced
+            or mode == "switch"
             or mode in SWITCH_CONTROLS
             or mode in self.spec.get("switch_design", {})
         ):
-            own, other = batch.sides
-            head = own.plans([actor])[0]
-            choices = np.vstack([own.plans(S.P), head])
-            enemy = weights @ np.vstack([other.plans([*targets, *S.Q]), np.stack(plans)])
-            plan = own.combine(choices, (batch.search @ enemy)[None, :], head=head)[0]
-            actor = own.actor(self.sim.game, plan, name)
+            # Hold Switch's continuation criterion fixed in the PPO ablations.
+            routing = np.asarray(records[0]["probs"]) if priced else weights
+            actor = combine(actor, routing)
 
         draws = [
             self.sim.draw([actor], [1.0], b, stream(key, "row", i), self.samples)
@@ -282,6 +330,7 @@ class Guided(Expansion):
             dual_added=float(dual_extra.sum()),
             pilot_scores=pilot_scores,
             extra_hands=2 * self.spec["hands"]
+            + int(priced) * len(draws) * self.samples
             + len(pilot_scores) * len(draws) * self.spec["pilot"],
             **audit,
         )

@@ -95,12 +95,12 @@ def score(game, state, frozen, n, horizon):
 
 def replay(root, seed, trial, arm, mode, device):
     spec = yaml.safe_load((root / "config_resolved.yaml").read_text())
-    method = PARENTS[arm]
+    method = arm if "pricing_rules" in spec else PARENTS[arm]
     if (
         seed not in spec["seeds"]
         or trial not in range(spec["repeats"])
         or method not in spec["arms"]
-        or spec["smoke"]
+        or (spec["smoke"] and "pricing_rules" not in spec)
     ):
         raise ValueError("Requires an existing full Switch run")
     folder = root / f"s{seed}" / f"t{trial}"
@@ -120,7 +120,7 @@ def replay(root, seed, trial, arm, mode, device):
             game, warm, known, spec["hands"], stream(seed, "trace-offline", trial)
         )
         selector = EvidenceSelector(lookup, S.R, solver, mode)
-    n, h = spec["eval_matches"], 64
+    n, h = spec["eval_matches"], 4 if spec["smoke"] else 64
     frozen = []
 
     def simulate(labels, rivals, key, templates=None, mix=None, keep=True):
