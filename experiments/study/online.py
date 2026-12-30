@@ -61,6 +61,7 @@ def match(
     attack=None,
     fit=False,
     solver=None,
+    selector=None,
 ):
     sim = t.sim
     sim.cache = [None, None]
@@ -70,6 +71,10 @@ def match(
         solver = PayoffLP((S.p @ S.M - S.M).T, 0.025)
     states = [m.initial(count) for m in models]
     live = mode in ("lp", "argmax", "specialist")
+    if selector is not None:
+        if mode != "lp":
+            raise ValueError("A frozen LP selector requires lp mode")
+        selector.reset(count)
     static = solver.solve(S.R.mean(1)) if mode in ("static", "same-start") else S.p
     if mode == "native":
         static = nash(S.M)[0]
@@ -103,7 +108,9 @@ def match(
                     for i in range(0, count, 256)
                 ]
             )
-            if mode == "lp":
+            if selector is not None:
+                X = selector.select(c)
+            elif mode == "lp":
                 X = np.stack([solver.solve(row) for row in c])
             elif mode == "specialist":
                 X = options[(c @ options.T).argmax(1)]
@@ -128,6 +135,8 @@ def match(
         )
         if live:
             states = advance(models, states, event, last, chosen, reward)
+        if selector is not None:
+            selector.observe(event, last)
         if templates:
             for i, g in enumerate(games):
                 g.update(event[i, : last[i] + 1], reward[i])
