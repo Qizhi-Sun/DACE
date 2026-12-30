@@ -124,12 +124,12 @@ def primary(root, spec):
     csv(folder / "paired.csv", pd.concat(paired))
 
 
-def report(root, spec):
+def report(root, spec, *, arms=ARMS):
     online = []
     for seed, trial, panel in panels(spec):
         baseline = None
-        for arm in ARMS:
-            base = Path(spec["source"]) if arm == "switch" else root
+        for arm in arms:
+            base = Path(spec.get("source", root)) if arm == "switch" else root
             frame = pd.read_csv(base / panel / "online" / arm / "results.csv")
             ids = (
                 frame.set_index(["mode", "h", "family", "opponent"]).sort_index().index

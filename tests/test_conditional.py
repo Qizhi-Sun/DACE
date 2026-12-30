@@ -144,3 +144,91 @@ def test_switch_training_reference(tmp_path):
         trainer.training_weights(101, "switch", 7, 123, mu, nu)[0],
         np.r_[1, mu, nu] / 1.4,
     )
+
+
+def test_switch_factorial_independence(tmp_path):
+    from unittest.mock import Mock
+    from experiments.conditional import factorial as f
+    from experiments.conditional.expand import Guided
+
+    spec = f.protocol()
+    assert set(spec["seeds"]).isdisjoint(protocol()["seeds"])
+    graph = f.jobs(spec)
+    seed = spec["seeds"][0]
+    for arm in f.DESIGN:
+        assert ((f.A, seed, 0) in graph[arm, seed, 0]) == (arm in (f.E, f.F))
+    trainer = Guided(Mock(), {}, spec, tmp_path)
+    mu, nu = np.array([0.0, 1.0]), np.array([0.25, 0.0, 0.25])
+
+    def weights(arm, x=mu, y=nu):
+        return trainer.training_weights(101, arm, 7, 123, x, y)
+
+    # The reference folder is empty. All independent arms must still run.
+    for arm in [f.A, f.B, f.C, f.D, f.G, f.H]:
+        assert weights(arm)[1]["reference_block"] is None
+    for arm in [f.D, f.G]:
+        np.testing.assert_array_equal(
+            weights(arm)[0], weights(arm, mu[::-1] * 80, nu * 0)[0]
+        )
+    np.testing.assert_allclose(
+        weights(f.D)[0], [0.5, 0.125, 0.125, 1 / 12, 1 / 12, 1 / 12]
+    )
+    np.testing.assert_allclose(weights(f.A)[0], [0.4, 0, 0.4, 0.1, 0, 0.1])
+    np.testing.assert_allclose(weights(f.B)[0], [0.4, 0.2, 0.2, 1 / 15, 1 / 15, 1 / 15])
+    np.testing.assert_allclose(weights(f.C)[0], [0.5, 0, 0.25, 0.125, 0, 0.125])
+    np.testing.assert_allclose(weights(f.C, mu * 80, nu * 0.1)[0], weights(f.C)[0])
+    np.testing.assert_allclose(np.sort(weights(f.H)[0]), np.sort(weights(f.C)[0]))
+    assert weights(f.C, mu * 0)[1]["uniform_fallback"]
+    np.testing.assert_allclose(weights(f.C, mu * 0, nu * 0)[0], weights(f.D)[0])
+
+
+def test_switch_reference_budgets_preserve_each_round(tmp_path):
+    from unittest.mock import Mock
+    from dace.experiment import json_file
+    from experiments.conditional import factorial as f
+    from experiments.conditional.expand import Guided
+
+    trainer = Guided(Mock(), {}, f.protocol(), tmp_path)
+    ref = np.array([[0.2 + i / 100, 0.1, 0.7 - i / 100] for i in range(51)])
+    for i, (a, _, b) in enumerate(ref):
+        json_file(
+            tmp_path / f"{i:03}_row.json",
+            dict(
+                mode="switch",
+                block=i,
+                k=i % 17,
+                key=i,
+                segments=[dict(target=a, stitched=b)],
+            ),
+        )
+    for arm in (f.E, f.F):
+        budgets = []
+        for i in range(51):
+            w, rec = trainer.training_weights(
+                101 + i, arm, i % 17, i, np.ones(2), np.ones(3)
+            )
+            origin = rec["reference_block"]
+            assert (origin == i) == (arm == f.E) and origin // 17 == i // 17
+            budgets.append([w[0], w[1:3].sum(), w[3:].sum()])
+            np.testing.assert_allclose(budgets[-1], ref[origin])
+        np.testing.assert_allclose(
+            np.asarray(budgets).reshape(3, 17, 3).sum(1), ref.reshape(3, 17, 3).sum(1)
+        )
+
+
+def test_switch_convergence_is_paired_before_averaging(tmp_path):
+    import pandas as pd
+    from experiments.conditional import factorial as f
+
+    rows = []
+    for seed, sign in enumerate([1, -1, 1, -1, 1]):
+        for arm, gain in zip(f.DESIGN, (4, 3, 2, 0, 3, 1, 2, 1)):
+            rows.append((seed, arm, sign * gain))
+    df = pd.DataFrame(rows, columns=["seed", "method", "gain"])
+    f.comparisons(tmp_path, "offline", df.set_index(["seed", "method"]))
+    q = pd.read_csv(tmp_path / "offline_contrasts.csv").set_index("contrast")
+    assert q.loc["total", "gain_positive"] == 3
+    assert q.loc["total", "gain_low"] < 0 < q.loc["total", "gain_high"]
+    assert q.loc["closer_than_fixed", "gain_mean"] == 3
+    assert q.loc["closer_than_rotated", "gain_mean"] == 2
+    assert q.loc["interaction", "gain_mean"] == pytest.approx(-0.2)

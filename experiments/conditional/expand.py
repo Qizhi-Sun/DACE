@@ -19,6 +19,39 @@ from .solver import RiskLP, refine
 SWITCH_CONTROLS = ("switch_equal", "switch_shuffle")
 
 
+def rotated_block(block, blocks):
+    """Move each reference budget to another target within its own sweep."""
+    start = block // 17 * 17
+    size = min(17, blocks - start)
+    if size < 2 or block < 0:
+        raise ValueError("Need at least two targets to rotate budgets")
+    return start + (block - start + size // 2) % size
+
+
+def switch_weights(mu, nu, within, key, budget=None):
+    """A fixed uniform control needs only the two pool sizes, never shadow prices."""
+    if within not in ("dual", "equal", "shuffle"):
+        raise ValueError(within)
+    if budget is None:
+        return allocate(mu, nu, within, key)
+    budget = np.asarray(budget, dtype=float)
+    if (
+        budget.shape != (3,)
+        or not np.isclose(budget.sum(), 1, rtol=0, atol=1e-10)
+        or not (budget >= 0).all()
+    ):
+        raise ValueError("Expected three nonnegative probabilities summing to one")
+    if within == "equal":
+        return np.r_[
+            budget[0],
+            np.full(len(mu), budget[1] / len(mu)),
+            np.full(len(nu), budget[2] / len(nu)),
+        ]
+    if not budget[0]:
+        raise ValueError("Positive target probability required")
+    return allocate(mu, nu, within, key, budget[1:] / budget[0])
+
+
 def allocate(mu, nu, mode, key, masses=None):
     """Shuffle and uniform controls keep both risk masses and the target mass."""
     rng = np.random.default_rng(key)
@@ -58,6 +91,36 @@ class Guided(Expansion):
         self.reference = reference
 
     def training_weights(self, n, mode, k, key, mu, nu):
+        if "switch_design" in self.spec:
+            rule, within = self.spec["switch_design"][mode]
+            block = n - self.spec["warm"] - 1
+            origin = None
+            if rule in ("copy", "rotate"):
+                origin = (
+                    block
+                    if rule == "copy"
+                    else rotated_block(block, self.spec["blocks"])
+                )
+                ref = read(self.reference / f"{origin:03}_row.json")
+                if ref["mode"] != "switch" or ref["block"] != origin:
+                    raise ValueError("Wrong reference trajectory")
+                if rule == "copy" and (ref["key"], ref["k"]) != (key, k):
+                    raise ValueError("Unpaired reference")
+                seg = ref["segments"][0]
+                a, b = seg["target"], seg["stitched"]
+                budget = (a, max(0.0, 1 - a - b), b)
+            else:
+                budget = None if rule == "own" else self.spec["budgets"][rule]
+            weights = switch_weights(mu, nu, within, stream(key, "perm"), budget)
+            return weights, dict(
+                weights=weights.tolist(),
+                original_mu=mu.tolist(),
+                original_nu=nu.tolist(),
+                reference_block=origin,
+                uniform_fallback=within != "equal"
+                and budget is not None
+                and any(p > 0 and not v.any() for p, v in zip(budget[1:], (mu, nu))),
+            )
         masses = None
         audit = {}
         if mode in SWITCH_CONTROLS:
@@ -113,6 +176,10 @@ class Guided(Expansion):
                 rollout_factory=self.factory,
                 continuation=state,
             )
+            if "switch_design" in self.spec:
+                counts = np.zeros(len(probs), dtype=int)
+                counts[active] = stats["opponent_counts"]
+                audit["opponent_counts"] = counts.tolist()
             records.append(
                 dict(
                     steps=stats["actual_steps"],
@@ -159,7 +226,11 @@ class Guided(Expansion):
             )
         else:
             actor = learn(weights, self.steps, key, None)
-        if mode == "switch" or mode in SWITCH_CONTROLS:
+        if (
+            mode == "switch"
+            or mode in SWITCH_CONTROLS
+            or mode in self.spec.get("switch_design", {})
+        ):
             own, other = batch.sides
             head = own.plans([actor])[0]
             choices = np.vstack([own.plans(S.P), head])
