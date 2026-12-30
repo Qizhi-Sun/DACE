@@ -71,6 +71,22 @@ def allocate(mu, nu, mode, key, masses=None):
     return normalize(np.r_[1.0, redistribute(mu, old), redistribute(nu, added)])
 
 
+def prior_weights(model, rewards, prior, smooth, budget=None):
+    """Price one uncertain target, preserving each risk class's total mass."""
+    prior = np.asarray(prior, dtype=float)
+    if (prior.shape != (rewards.shape[1],) or not np.isfinite(prior).all()
+            or np.any(prior < 0) or not np.isclose(prior.sum(), 1, atol=1e-10, rtol=0)):
+        raise ValueError("Invalid target probabilities")
+    if not 0 <= smooth <= 1:
+        raise ValueError("Smoothing must be in [0,1]")
+    model.solve(rewards @ prior)
+    mu, nu = model.mu, model.nu
+    dual = switch_weights(mu, nu, "dual", 0, budget)
+    uniform = switch_weights(mu, nu, "equal", 0, budget)
+    w = (1 - smooth) * dual + smooth * uniform
+    return np.r_[prior * w[0], w[1:]]
+
+
 def schedule(order, history, spec):
     i = len(history)
     if i < spec["final_round"] + spec["coverage_quota"]:
@@ -152,14 +168,26 @@ class Guided(Expansion):
             )
         return weights, audit
 
-    def row(self, S, mode, k, key, name):
+    def row(self, S, mode, k, key, name, *, prior=None, smooth=0.0, budget=None):
         batch = Samples(self.sim.game, self.spec["hands"], stream(key, "explore"))
         model, (_, mu, nu, old), plans = refine(S, batch, self.spec)
-        rivals = [S.T[k], *S.Q] + [
+        if prior is None:
+            targets = [S.T[k]]
+            weights, audit = self.training_weights(len(S.P), mode, k, key, mu[k], nu[k])
+            dual_long, dual_extra = mu[k], nu[k]
+        else:
+            if mode != "switch":
+                raise ValueError("Prior experiment requires Switch")
+            targets = S.T
+            weights = prior_weights(model, S.R, prior, smooth, budget)
+            dual_long, dual_extra = model.mu, model.nu
+            audit = dict(weights=weights.tolist(), prior=list(map(float, prior)),
+                         smooth=smooth, budget=budget, original_mu=dual_long.tolist(),
+                         original_nu=dual_extra.tolist())
+        rivals = [*targets, *S.Q] + [
             batch.sides[1].actor(self.sim.game, y, f"{name}-b{j}")
             for j, y in enumerate(plans)
         ]
-        weights, audit = self.training_weights(len(S.P), mode, k, key, mu[k], nu[k])
         records = []
 
         def learn(probs, steps, seed, state):
@@ -184,8 +212,8 @@ class Guided(Expansion):
                 dict(
                     steps=stats["actual_steps"],
                     key=seed,
-                    target=float(probs[0]),
-                    stitched=float(probs[1 + len(S.Q) :].sum()),
+                    target=float(probs[:len(targets)].sum()),
+                    stitched=float(probs[len(targets) + len(S.Q) :].sum()),
                 )
             )
             return a
@@ -234,7 +262,7 @@ class Guided(Expansion):
             own, other = batch.sides
             head = own.plans([actor])[0]
             choices = np.vstack([own.plans(S.P), head])
-            enemy = weights @ np.vstack([other.plans([S.T[k], *S.Q]), np.stack(plans)])
+            enemy = weights @ np.vstack([other.plans([*targets, *S.Q]), np.stack(plans)])
             plan = own.combine(choices, (batch.search @ enemy)[None, :], head=head)[0]
             actor = own.actor(self.sim.game, plan, name)
 
@@ -250,8 +278,8 @@ class Guided(Expansion):
             variance=[float(v.var(ddof=1) / len(v)) for v in draws[: len(S.Q)]],
             segments=records,
             delta=improvements(row, extra).tolist(),
-            dual_original=float(mu[k].sum()),
-            dual_added=float(nu[k].sum()),
+            dual_original=float(dual_long.sum()),
+            dual_added=float(dual_extra.sum()),
             pilot_scores=pilot_scores,
             extra_hands=2 * self.spec["hands"]
             + len(pilot_scores) * len(draws) * self.spec["pilot"],

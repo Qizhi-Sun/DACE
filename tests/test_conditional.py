@@ -9,6 +9,27 @@ from experiments.conditional.run import protocol, jobs, ARMS
 from experiments.study.setup import SEEDS, DEV
 
 
+def test_prior_reprices_and_smooths_without_moving_class_mass():
+    from experiments.conditional.expand import prior_weights, switch_weights
+    model = RiskLP(np.array([[0., .05], [0., -.01]]), .025,
+                   np.array([[0., .02], [0., .01]]), .5)
+    R = np.array([[.02, .25], [.20, .01]])
+    x = prior_weights(model, R, [.5, .5], 0.)
+    assert x[2:4].sum() == 0  # the mean objective leaves the hard constraints slack
+    a = prior_weights(model, R, [1., 0.], 0.)
+    assert a[2] > 0 and a[3] == 0 and a[1] == 0
+    np.testing.assert_allclose(a[[0, 2, 3, 4, 5]], switch_weights(model.mu, model.nu, "dual", 0))
+    b = prior_weights(model, R, [1., 0.], .5)
+    c = prior_weights(model, R, [1., 0.], 1.)
+    np.testing.assert_allclose(b, (a + c) / 2)
+    np.testing.assert_allclose(b.reshape(3, 2).sum(1), a.reshape(3, 2).sum(1))
+    np.testing.assert_allclose(prior_weights(model, R, [.5, .5], 1., [.5, .25, .25]),
+                               [.25, .25, .125, .125, .125, .125])
+    for incorrect in ([0., 0.], [1.], [-1., 2.], [np.nan, 1.]):
+        with pytest.raises(ValueError):
+            prior_weights(model, R, incorrect, 0.)
+
+
 def test_design():
     spec = protocol()
     assert not set(spec["seeds"]).intersection((*DEV, *SEEDS))
