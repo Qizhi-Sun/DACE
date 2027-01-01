@@ -72,7 +72,7 @@ def arguments():
     return ap.parse_args()
 
 
-def dispatch(args, root, spec, graph, worker, module):
+def dispatch(args, root, spec, graph, worker, module, *, gpu_jobs=("psd", "online")):
     (root / "logs").mkdir(parents=True, exist_ok=True)
     with lock(root / ".config.lock"):
         locked_config(root, spec)
@@ -102,7 +102,7 @@ def dispatch(args, root, spec, graph, worker, module):
                 args.part,
                 graph=graph,
                 module=module,
-                gpu_jobs=("psd", "online"),
+                gpu_jobs=gpu_jobs,
             )
 
 
