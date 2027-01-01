@@ -53,7 +53,8 @@ def freeze(root, spec, seed, trial, warm, t, folder):
         if (arm, "basic", spec["risk"]) not in frozen:
             continue
         for mode in ("board", "whole", "private", "both"):
-            if mode != "board" and arm not in ("C", "dual"):
+            paired = mode == "whole" and arm in spec.get("paired_whole", [])
+            if mode != "board" and arm not in ("C", "dual") and not paired:
                 continue
             for beta in RATES if mode == "board" else (spec["beta"],):
                 model, result, _ = refine(
@@ -212,17 +213,26 @@ def online(root, spec, seed, trial):
     count = spec["eval_matches"]
     games = [g for g in templates for _ in range(count)]
     horizon = 4 if spec["smoke"] else 64
-    for arm in spec.get("controls", ONLINE):
+    for arm in spec.get("online_controls", spec.get("controls", ONLINE)):
         dst = folder / "online" / arm
         dst.mkdir(exist_ok=True, parents=True)
         if (dst / "results.csv").exists():
             continue
-        S = train(root, spec, arm, seed, trial, read=True, initial_state=(warm, t))
-        models = models_for(dst, S, t, key, seed)
-        with np.load(folder / "solver" / (arm + ".npz")) as z:
-            solver = RiskLP(z["loss"], spec["risk"], z["extra"], spec["beta"])
+        if arm == "sp":
+            S = warm.clone()
+            S.P = setup.snapshots(folder / "selfplay", t.sim.game, spec)
+            S.M = np.load(folder / "sp-m.npy")
+            # The native final snapshot does not use a risk solver or a history model.
+            S.p = np.eye(1, len(S.P), len(S.P) - 1)[0]
+            models, solver, modes = [], None, ("sp",)
+        else:
+            S = train(root, spec, arm, seed, trial, read=True, initial_state=(warm, t))
+            models = models_for(dst, S, t, key, seed)
+            with np.load(folder / "solver" / (arm + ".npz")) as z:
+                solver = RiskLP(z["loss"], spec["risk"], z["extra"], spec["beta"])
+            modes = spec.get("online_modes", ("lp", "static"))
         rows = []
-        for mode in ("lp", "static"):
+        for mode in modes:
             r, _, pressure = match(
                 S,
                 t,
@@ -237,7 +247,7 @@ def online(root, spec, seed, trial):
             )
             for j, g in enumerate(templates):
                 ix = slice(j * count, (j + 1) * count)
-                for h in [4, 16, 32, 64]:
+                for h in spec.get("horizons", [4, 16, 32, 64]):
                     if h > horizon:
                         continue
                     rows.append(
@@ -250,7 +260,7 @@ def online(root, spec, seed, trial):
                             family=g.family,
                             opponent=g.identity,
                             reward=r[:h, ix].mean(),
-                            pressure=pressure[:h, ix].mean(),
+                            pressure=pressure[:h, ix].mean() if arm != "sp" else None,
                         )
                     )
         csv(dst / "results.csv", pd.DataFrame(rows))
