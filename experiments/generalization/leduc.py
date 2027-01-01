@@ -30,7 +30,13 @@ def protocol(smoke):
 
 def execute(root, spec, name, seed, trial):
     if name in ARMS:
-        train(root, spec, name, seed, trial)
+        population = train(root, spec, name, seed, trial)
+        routed = name in ("switch", "fixed_equal")
+        expected = "lookup" if routed else "mlp"
+        if any(a.kind != expected for a in population.P[-spec["blocks"] :]):
+            raise RuntimeError(
+                f"Unexpected actor representation for {name}, expected {expected}"
+            )
     else:
         run.execute(root, spec, name, seed, trial)
 

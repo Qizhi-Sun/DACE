@@ -308,7 +308,7 @@ class Guided(Expansion):
             priced
             or mode == "switch"
             or mode in SWITCH_CONTROLS
-            or mode in self.spec.get("switch_design", {})
+            or (mode != "dual" and mode in self.spec.get("switch_design", {}))
         ):
             # Hold Switch's continuation criterion fixed in the PPO ablations.
             routing = np.asarray(records[0]["probs"]) if priced else weights
